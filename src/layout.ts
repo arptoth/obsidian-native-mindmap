@@ -39,6 +39,7 @@ export function normalizeLayout(v: unknown, fallback: LayoutMode = 'mindmap'): L
 export interface TreeNode {
 	id: string;
 	children: TreeNode[];
+	pos?: { x: number; y: number };
 }
 
 export interface LayoutOptions {
@@ -63,7 +64,7 @@ export function layoutTree<T extends TreeNode>(
 ): Map<string, Placed> {
 	const out = new Map<string, Placed>();
 	const heights = new Map<string, number>();
-	const kids = (n: TreeNode) => (n === root ? n.children : opt.kids ? opt.kids(n) : n.children);
+	const kids = (n: TreeNode) => (opt.kids ? opt.kids(n) : n.children);
 	const vGap = (depth: number) => (depth === 0 ? opt.vGap * 2 : depth === 1 ? opt.vGap * 1.3 : opt.vGap);
 	const hGap = (depth: number) => (depth === 0 ? opt.hGap * 1.4 : opt.hGap);
 
@@ -194,5 +195,51 @@ export function layoutTree<T extends TreeNode>(
 	}
 	placeChildren(out, right, rx, rs.w, 0, 1, 0, branchOf);
 	placeChildren(out, left, rx, rs.w, 0, -1, 0, branchOf);
+	return out;
+}
+
+/**
+ * Lay out multiple independent trees side by side, preserving each tree's own
+ * internal layout. Any tree whose root has an explicit manual `pos` is placed
+ * with its root center at `(pos.x, pos.y)` instead of auto-stacking.
+ */
+export function layoutForest<T extends TreeNode>(
+	roots: T[],
+	size: (id: string) => Size,
+	opt: LayoutOptions,
+	treeGap = 140,
+): Map<string, Placed> {
+	if (roots.length === 0) return new Map();
+
+	const out = new Map<string, Placed>();
+	let cursorX = 0;
+	let autoPlacedCount = 0;
+
+	roots.forEach((root) => {
+		const single = layoutTree(root, size, opt);
+		let minX = Infinity;
+		let maxX = -Infinity;
+		for (const p of single.values()) {
+			minX = Math.min(minX, p.x);
+			maxX = Math.max(maxX, p.x + p.w);
+		}
+		if (minX === Infinity) return;
+		if (root.pos) {
+			const dx = root.pos.x;
+			const dy = root.pos.y;
+			for (const [id, p] of single) {
+				out.set(id, { ...p, x: p.x + dx, y: p.y + dy });
+			}
+			cursorX = Math.max(cursorX, maxX + dx + treeGap);
+		} else {
+			const shiftX = autoPlacedCount === 0 ? 0 : cursorX - minX;
+			for (const [id, p] of single) {
+				out.set(id, { ...p, x: p.x + shiftX });
+			}
+			cursorX = Math.max(cursorX, maxX + shiftX + treeGap);
+			autoPlacedCount++;
+		}
+	});
+
 	return out;
 }

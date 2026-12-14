@@ -126,6 +126,25 @@ export class WorkspaceLeaf {}
 export class HoverPopover {}
 export class TFile {}
 export class TFolder {}
+export class App {}
+export class Scope {
+	constructor(_parent?: any) {}
+	register(_mods: any, _key: any, _cb: any) {}
+}
+export class FuzzySuggestModal<T> {
+	app: any;
+	constructor(app: any) {
+		this.app = app;
+	}
+	setPlaceholder(_p: string) {}
+	open() {}
+	close() {}
+	onClose() {}
+}
+export function parseLinktext(link: string) {
+	const [path, subpath = ''] = link.split('#');
+	return { path, subpath };
+}
 
 export class TextFileView extends Component {
 	app: any;
