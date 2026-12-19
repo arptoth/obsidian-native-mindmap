@@ -27,6 +27,18 @@ interface CanvasMenuEvents {
 	on(name: 'canvas:node-menu', callback: (menu: Menu, node: CanvasNode) => void): EventRef;
 }
 
+interface PiAgentPluginLike {
+	getEditorSelection?: () => string;
+	graph?: { getActiveFile?: () => TFile | undefined };
+}
+
+interface PluginManagerApp {
+	plugins?: {
+		plugins?: Record<string, unknown>;
+		getPlugin?(id: string): unknown;
+	};
+}
+
 const TEMPLATE = `---\n${FRONTMATTER_KEY}: basic\n---\n\n# Central idea\n`;
 
 export default class MindmapPlugin extends Plugin {
@@ -34,6 +46,7 @@ export default class MindmapPlugin extends Plugin {
 	/** Leaves the user explicitly switched to Markdown, keyed to the file they show. */
 	private markdownLeaves = new WeakMap<WorkspaceLeaf, string>();
 	private headerActions = new WeakMap<MarkdownView, HTMLElement>();
+	private piPatched = false;
 	canvasMaps = new CanvasMindmaps(this);
 
 	async onload() {
@@ -52,6 +65,7 @@ export default class MindmapPlugin extends Plugin {
 			this.app.workspace.on('layout-change', () => {
 				this.syncHeaderActions();
 				this.canvasMaps.attachAll();
+				this.patchPiAgentSelection();
 			}),
 		);
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.canvasMaps.attachAll()));
@@ -78,6 +92,7 @@ export default class MindmapPlugin extends Plugin {
 			}
 			this.syncHeaderActions();
 			this.canvasMaps.attachAll();
+			this.patchPiAgentSelection();
 		});
 	}
 
@@ -103,6 +118,55 @@ export default class MindmapPlugin extends Plugin {
 	isMindmapFile(file: TFile): boolean {
 		if (file.extension !== 'md') return false;
 		return !!this.app.metadataCache.getFileCache(file)?.frontmatter?.[FRONTMATTER_KEY];
+	}
+
+	// ─── External integrations (obsidian-pi) ──────────────────────────────────
+
+	/**
+	 * Expose selected mindmap node(s) to the `pi-agent` plugin's active-note selection
+	 * context without modifying `pi-agent` itself.
+	 */
+	private patchPiAgentSelection() {
+		if (this.piPatched) return;
+		const mgr = (this.app as unknown as PluginManagerApp).plugins;
+		const pi = (mgr?.getPlugin?.('pi-agent') ?? mgr?.plugins?.['pi-agent']) as PiAgentPluginLike | undefined;
+		if (!pi || typeof pi.getEditorSelection !== 'function') return;
+		this.piPatched = true;
+		// eslint-disable-next-line @typescript-eslint/no-this-alias -- monkey-around wrappers rebind `this`
+		const plugin = this;
+		this.register(
+			around(pi as unknown as { getEditorSelection: () => string }, {
+				getEditorSelection(next) {
+					return function (this: PiAgentPluginLike) {
+						const existing = next.call(this);
+						if (existing && existing.trim()) return existing;
+						return plugin.getActiveMindmapSelection(this);
+					};
+				},
+			}),
+		);
+	}
+
+	private getActiveMindmapSelection(pi?: PiAgentPluginLike): string {
+		const activeView = this.app.workspace.getActiveViewOfType(MindmapView);
+		if (activeView) {
+			const sel = activeView.getSelection();
+			if (sel) return sel;
+		}
+		const targetFile = pi?.graph?.getActiveFile?.() ?? this.app.workspace.getActiveFile();
+		const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_MINDMAP);
+		if (targetFile) {
+			for (const leaf of leaves) {
+				if (leaf.view instanceof MindmapView && leaf.view.file?.path === targetFile.path) {
+					return leaf.view.getSelection();
+				}
+			}
+		}
+		// Fallback: if only one mindmap leaf is open and has a selection.
+		if (leaves.length === 1 && leaves[0].view instanceof MindmapView) {
+			return leaves[0].view.getSelection();
+		}
+		return '';
 	}
 
 	// ─── View switching ────────────────────────────────────────────────────────

@@ -20,10 +20,12 @@ import {
 import type MindmapPlugin from './main';
 import {
 	LAYOUTS,
+	expandGapsForObstacles,
 	layoutForest,
 	normalizeLayout,
 	type LayoutMode,
 	type LayoutOptions,
+	type Obstacle,
 	type Placed,
 	type Side,
 	type Size,
@@ -49,6 +51,7 @@ import {
 	uid,
 } from './model';
 import { ShortcutsModal } from './shortcuts';
+import { hasTodoLines, parseTodoLines, toggleTodoLine } from './todos';
 
 export const VIEW_TYPE_MINDMAP = 'native-mindmap';
 
@@ -165,6 +168,39 @@ interface Camera {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 const r1 = (n: number) => Math.round(n * 10) / 10;
+
+const BR_TAG_RE = /<br\s*\/?>/gi;
+
+function toEditorText(markdown: string): string {
+	return markdown.replace(BR_TAG_RE, '\n');
+}
+
+function readEditorRawText(el: HTMLElement): string {
+	let raw = '';
+	const walk = (node: Node) => {
+		if (node.nodeType === Node.TEXT_NODE) {
+			raw += node.nodeValue ?? '';
+		} else if (node.nodeType === Node.ELEMENT_NODE) {
+			const tag = (node as HTMLElement).tagName;
+			if (tag === 'BR') {
+				raw += '\n';
+			} else {
+				const isBlock = tag === 'DIV' || tag === 'P';
+				if (isBlock && raw.length > 0 && !raw.endsWith('\n')) raw += '\n';
+				for (const child of Array.from(node.childNodes)) walk(child);
+			}
+		}
+	};
+	for (const child of Array.from(el.childNodes)) walk(child);
+	return raw;
+}
+
+function normalizeEditedText(raw: string): string {
+	const lines = raw.split(/\r?\n/).map((line) => line.replace(/[ \t]+/g, ' ').trim());
+	while (lines.length && lines[0] === '') lines.shift();
+	while (lines.length && lines[lines.length - 1] === '') lines.pop();
+	return lines.join('<br>');
+}
 
 interface YouTubeInfo {
 	id: string;
@@ -328,6 +364,13 @@ export class MindmapView extends TextFileView {
 	private embedPickerOpen = false;
 	private undoStack: Snapshot[] = [];
 	private redoStack: Snapshot[] = [];
+	private floatingClipboard: {
+		clipboardText: string;
+		items: { text: string; size?: CardSize; dx: number; dy: number }[];
+		anchorX: number;
+		anchorY: number;
+		pasteCount: number;
+	} | null = null;
 
 	private cam: Camera = { x: 0, y: 0, k: 1 };
 	private camFrame = 0;
@@ -335,6 +378,10 @@ export class MindmapView extends TextFileView {
 	private pendingLayout = false;
 	private renderChain: Promise<void> = Promise.resolve();
 	private relayoutFrame = 0;
+	private activeObstacleIds = new Set<string>();
+	private lastObstacleSig = '';
+	private liveDragLayoutFrame = 0;
+	private draggedFloatingId: string | null = null;
 
 	private drag: DragState | null = null;
 	private bendDrag: BendDragState | null = null;
@@ -455,7 +502,13 @@ export class MindmapView extends TextFileView {
 	}
 
 	private reset() {
+		cancelAnimationFrame(this.liveDragLayoutFrame);
+		this.liveDragLayoutFrame = 0;
+		this.draggedFloatingId = null;
+		this.activeObstacleIds.clear();
+		this.lastObstacleSig = '';
 		this.editing = null;
+		this.clearMarquee();
 		this.cancelConnecting();
 		this.selectedLinkId = null;
 		this.undoStack = [];
@@ -479,6 +532,7 @@ export class MindmapView extends TextFileView {
 		this.registerDomEvent(vp, 'pointermove', (e) => this.onPointerMove(e));
 		this.registerDomEvent(vp, 'pointerup', (e) => this.onPointerUp(e));
 		this.registerDomEvent(vp, 'pointercancel', (e) => this.onPointerUp(e));
+		this.registerDomEvent(vp, 'lostpointercapture', (e) => this.onPointerUp(e));
 		this.registerDomEvent(vp, 'wheel', (e) => this.onWheel(e), { passive: false });
 		this.registerDomEvent(this.containerEl, 'keydown', (e) => this.onKeyDown(e));
 		this.registerDomEvent(this.containerEl, 'keyup', (e) => {
@@ -509,6 +563,8 @@ export class MindmapView extends TextFileView {
 	async onClose() {
 		cancelAnimationFrame(this.camFrame);
 		cancelAnimationFrame(this.relayoutFrame);
+		cancelAnimationFrame(this.liveDragLayoutFrame);
+		this.liveDragLayoutFrame = 0;
 	}
 
 	onResize() {
@@ -708,7 +764,6 @@ export class MindmapView extends TextFileView {
 	}
 
 	private hasMediaContent(id: string, nv: NodeView): boolean {
-		if (this.floatings.has(id)) return true;
 		if (nv.content.querySelector('img, .markdown-embed, .internal-embed, .pdf-embed, .mm-html-embed, .mm-yt-card, iframe')) {
 			return true;
 		}
@@ -815,7 +870,8 @@ export class MindmapView extends TextFileView {
 	}
 
 	private async doRender(animate: boolean): Promise<void> {
-		if (!this.doc) return;
+		const doc = this.doc;
+		if (!doc) return;
 		const prevParents = this.parents;
 		const created = new Set<string>();
 		// Markdown rendering is async and the tree may change meanwhile, so sync
@@ -823,8 +879,18 @@ export class MindmapView extends TextFileView {
 		let visible = this.syncViews(created);
 		for (let pass = 0; pass < 3 && visible.jobs.length; pass++) {
 			await Promise.all(visible.jobs);
+			if (this.doc !== doc) return;
 			visible = this.syncViews(created);
 		}
+		let sizeReset = false;
+		for (const f of doc.floating) {
+			const nv = this.views.get(f.id);
+			if (!f.size || !nv || this.editing?.id === f.id || nv.renderedText !== f.text || nv.pendingText !== null) continue;
+			if (this.hasMediaContent(f.id, nv)) continue;
+			delete f.size;
+			sizeReset = true;
+		}
+		if (sizeReset) this.requestSave();
 		this.applyRender(visible.list, created, prevParents, animate);
 	}
 
@@ -971,7 +1037,61 @@ export class MindmapView extends TextFileView {
 		nv.pendingText = text;
 		const component = new Component();
 		const tmp = createDiv();
-		if (text.trim()) await MarkdownRenderer.render(this.app, text, tmp, this.file?.path ?? '', component);
+		const isTodo = hasTodoLines(text);
+		if (isTodo) {
+			const listEl = tmp.createDiv({ cls: 'mm-todo-list' });
+			for (const line of parseTodoLines(text)) {
+				if (line.kind === 'todo') {
+					const itemEl = listEl.createDiv({
+						cls: line.checked ? ['mm-todo-item', 'is-checked'] : 'mm-todo-item',
+					});
+					const cb = itemEl.createEl('button', {
+						cls: 'mm-todo-checkbox',
+						attr: {
+							type: 'button',
+							role: 'checkbox',
+							'aria-checked': line.checked ? 'true' : 'false',
+							'data-todo-index': String(line.lineIndex),
+							tabindex: '-1',
+						},
+					});
+					if (line.checked) {
+						const svg = cb.createSvg('svg', {
+							attr: {
+								viewBox: '0 0 12 12',
+								width: '10',
+								height: '10',
+								'aria-hidden': 'true',
+							},
+						});
+						svg.createSvg('path', {
+							attr: {
+								d: 'M2.2 6.2 L4.9 8.8 L9.8 3.4',
+							},
+						});
+					}
+					const textEl = itemEl.createSpan({ cls: 'mm-todo-text' });
+					if (line.body.trim()) {
+						const lineTmp = createDiv();
+						await MarkdownRenderer.render(this.app, line.body, lineTmp, this.file?.path ?? '', component);
+						const firstLine = lineTmp.firstElementChild;
+						const lineSource = lineTmp.childElementCount === 1 && firstLine?.tagName === 'P' ? firstLine : lineTmp;
+						while (lineSource.firstChild) textEl.appendChild(lineSource.firstChild);
+					}
+				} else {
+					const plainEl = listEl.createDiv({ cls: 'mm-todo-plain' });
+					if (line.text.trim()) {
+						const lineTmp = createDiv();
+						await MarkdownRenderer.render(this.app, line.text, lineTmp, this.file?.path ?? '', component);
+						const firstLine = lineTmp.firstElementChild;
+						const lineSource = lineTmp.childElementCount === 1 && firstLine?.tagName === 'P' ? firstLine : lineTmp;
+						while (lineSource.firstChild) plainEl.appendChild(lineSource.firstChild);
+					}
+				}
+			}
+		} else if (text.trim()) {
+			await MarkdownRenderer.render(this.app, text, tmp, this.file?.path ?? '', component);
+		}
 		if (seq !== nv.renderSeq || this.editing?.id === nv.el.dataset.id) {
 			component.unload();
 			return;
@@ -983,7 +1103,7 @@ export class MindmapView extends TextFileView {
 
 		nv.content.empty();
 		const first = tmp.firstElementChild;
-		const source = tmp.childElementCount === 1 && first?.tagName === 'P' ? first : tmp;
+		const source = !isTodo && tmp.childElementCount === 1 && first?.tagName === 'P' ? first : tmp;
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
 		this.renderHtmlEmbedPreviews(nv, text, seq);
 		this.renderYouTubePreview(nv, text);
@@ -1115,15 +1235,34 @@ export class MindmapView extends TextFileView {
 			const el = this.views.get(v.node.id)!.el;
 			sizes.set(v.node.id, { w: el.offsetWidth, h: el.offsetHeight });
 		}
-		const layout = layoutForest(this.doc!.roots, (id) => sizes.get(id) ?? { w: 0, h: 0 }, this.layoutOptions());
-		// Add floating cards directly to the layout map at their world coordinates.
+		const baseLayout = layoutForest(this.doc!.roots, (id) => sizes.get(id) ?? { w: 0, h: 0 }, this.layoutOptions());
+		const obstacles: Obstacle[] = [];
 		for (const f of this.doc!.floating) {
 			const nv = this.views.get(f.id);
 			if (!nv) continue;
 			const w = nv.el.offsetWidth;
 			const h = nv.el.offsetHeight;
 			sizes.set(f.id, { w, h });
-			layout.set(f.id, { x: f.x - w / 2, y: f.y, w, h, depth: 0, side: 1, branch: -1 });
+			obstacles.push({ id: f.id, x: f.x - w / 2, y: f.y, w, h });
+		}
+		let layout: Map<string, Placed>;
+		if (this.plugin.settings.avoidFloatingOverlap && obstacles.length > 0) {
+			const expanded = expandGapsForObstacles(this.doc!.roots, baseLayout, obstacles, {
+				mode: this.layoutMode(),
+				kids: (n) => ((n as MindNode).collapsed ? [] : n.children),
+				prevActiveIds: this.activeObstacleIds,
+			});
+			layout = expanded.layout;
+			this.activeObstacleIds = expanded.activeIds;
+			this.lastObstacleSig = expanded.signature;
+		} else {
+			layout = baseLayout;
+			this.activeObstacleIds.clear();
+			this.lastObstacleSig = '';
+		}
+		// Add floating cards directly to the layout map at their world coordinates.
+		for (const obs of obstacles) {
+			layout.set(obs.id, { x: obs.x, y: obs.y, w: obs.w, h: obs.h, depth: 0, side: 1, branch: -1 });
 		}
 		this.layout = layout;
 		this.contentEl.toggleClass('mm-no-anim', !anim);
@@ -1299,8 +1438,8 @@ export class MindmapView extends TextFileView {
 	}
 
 	private setPath(path: SVGPathElement, d: string) {
+		path.setAttribute('d', d);
 		if (SUPPORTS_CSS_D) path.style.setProperty('d', `path("${d}")`);
-		else path.setAttribute('d', d);
 	}
 
 	// ─── Camera ────────────────────────────────────────────────────────────────
@@ -1547,6 +1686,7 @@ export class MindmapView extends TextFileView {
 	}
 
 	async startEdit(id: string, mode: 'end' | 'select' | { replace: string }, newSnapshot?: Snapshot) {
+		this.clearMarquee();
 		if (this.editing && this.editing.id !== id) this.commitEdit();
 		await this.renderChain;
 		const existingText = this.getNodeText(id);
@@ -1566,7 +1706,7 @@ export class MindmapView extends TextFileView {
 		const c = nv.content;
 		c.empty();
 		c.removeClass('is-empty');
-		c.textContent = typeof mode === 'object' ? mode.replace : existingText;
+		c.textContent = typeof mode === 'object' ? mode.replace : toEditorText(existingText);
 		c.contentEditable = 'plaintext-only';
 		if (c.contentEditable !== 'plaintext-only') c.contentEditable = 'true';
 		c.focus({ preventScroll: true });
@@ -1598,7 +1738,7 @@ export class MindmapView extends TextFileView {
 		const node = this.nodes.get(ed.id);
 		const floating = this.floatings.get(ed.id);
 		if (!nv || (!node && !floating)) return false;
-		const text = (nv.content.textContent ?? '').replace(/\s+/g, ' ').trim();
+		const text = normalizeEditedText(readEditorRawText(nv.content));
 		this.endEditing(nv);
 		if (ed.isNew && !text) {
 			if (node) this.discardNew(node);
@@ -1651,6 +1791,23 @@ export class MindmapView extends TextFileView {
 		void this.render(true);
 	}
 
+	private insertEditorNewline(content: HTMLElement) {
+		if (!content.doc.execCommand('insertLineBreak') && !content.doc.execCommand('insertText', false, '\n')) {
+			const sel = content.win.getSelection();
+			if (sel && sel.rangeCount > 0) {
+				const range = sel.getRangeAt(0);
+				range.deleteContents();
+				const nl = content.doc.createTextNode('\n');
+				range.insertNode(nl);
+				range.setStartAfter(nl);
+				range.collapse(true);
+				sel.removeAllRanges();
+				sel.addRange(range);
+			}
+		}
+		this.scheduleRelayout();
+	}
+
 	private onEditorKeyDown(e: KeyboardEvent, id: string) {
 		if (this.editing?.id !== id || e.isComposing) return;
 		const mod = Platform.isMacOS ? e.metaKey : e.ctrlKey;
@@ -1667,7 +1824,12 @@ export class MindmapView extends TextFileView {
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			e.stopPropagation();
-			if (!e.shiftKey) this.commitEdit();
+			if (e.shiftKey) {
+				const nv = this.views.get(id);
+				if (nv) this.insertEditorNewline(nv.content);
+			} else {
+				this.commitEdit();
+			}
 		} else if (e.key === 'Tab') {
 			e.preventDefault();
 			e.stopPropagation();
@@ -2189,11 +2351,46 @@ export class MindmapView extends TextFileView {
 	private async copy(id: string) {
 		const branches = this.selection.has(id) ? this.selectedBranches(true) : [];
 		const nodes = branches.length ? branches : [this.nodes.get(id)].filter((n): n is MindNode => !!n);
-		if (nodes.length) await navigator.clipboard.writeText(toMarkdownList(nodes));
+		const floatings = this.selection.has(id)
+			? (this.doc?.floating.filter((f) => this.selection.has(f.id)) ?? [])
+			: [this.floatings.get(id)].filter((f): f is FloatingNode => !!f);
+		const parts: string[] = [];
+		if (nodes.length) parts.push(toMarkdownList(nodes));
+		if (floatings.length) parts.push(floatings.map((f) => `- ${f.text}`).join('\n'));
+		const clipboardText = parts.join('\n');
+		if (!clipboardText) return;
+		if (floatings.length > 0 && nodes.length === 0) {
+			const anchor = floatings[0];
+			this.floatingClipboard = {
+				clipboardText,
+				items: floatings.map((f) => ({
+					text: f.text,
+					size: f.size,
+					dx: f.x - anchor.x,
+					dy: f.y - anchor.y,
+				})),
+				anchorX: anchor.x,
+				anchorY: anchor.y,
+				pasteCount: 0,
+			};
+		} else {
+			this.floatingClipboard = null;
+		}
+		try {
+			await navigator.clipboard.writeText(clipboardText);
+		} catch {
+			// Clipboard write may be unavailable or denied in some contexts.
+		}
 	}
 
 	private async cut(id: string) {
-		if (!this.parents.get(id)) return;
+		const canCut =
+			!!this.parents.get(id) ||
+			this.floatings.has(id) ||
+			(this.selection.has(id) &&
+				(this.selectedBranches().length > 0 ||
+					Array.from(this.selection).some((sid) => this.floatings.has(sid))));
+		if (!canCut) return;
 		await this.copy(id);
 		if (this.selection.has(id)) await this.deleteSelection();
 		else await this.deleteNode(id);
@@ -2320,28 +2517,51 @@ export class MindmapView extends TextFileView {
 	private async pasteText(text: string) {
 		if (!this.doc || !text.trim()) return;
 		const id = this.selectedId;
-		if (id && this.floatings.has(id)) {
-			const f = this.floatings.get(id)!;
-			const clean = text.replace(/\s*\n\s*/g, ' ').trim();
-			if (!clean) return;
+		const parent = id ? this.nodes.get(id) : undefined;
+		if (parent) {
+			const added = parseFragment(text);
+			if (!added.length) return;
 			await this.mutate(() => {
-				f.text = f.text.trim() ? `${f.text.trim()} ${clean}` : clean;
+				parent.collapsed = false;
+				parent.children.push(...added);
+				this.selectedId = added[0].id;
 			});
 			return;
 		}
-		const parent = id ? this.nodes.get(id) : undefined;
-		if (!parent) {
-			const pos = this.lastPointerWorld ?? this.defaultFloatingPos();
-			await this.addFloatingNote(pos, text.replace(/\s*\n\s*/g, ' ').trim());
+		const selFloat = id ? this.floatings.get(id) : undefined;
+		if (this.floatingClipboard && this.floatingClipboard.clipboardText.trim() === text.trim()) {
+			this.floatingClipboard.pasteCount++;
+			const pos = selFloat
+				? { x: selFloat.x + 28, y: selFloat.y + 28 }
+				: (this.lastPointerWorld ?? this.defaultFloatingPos());
+			const items = this.floatingClipboard.items;
+			const newIds: string[] = [];
+			await this.mutate(() => {
+				for (const item of items) {
+					const f = createFloatingNode(item.text, pos.x + item.dx, pos.y + item.dy, undefined, item.size);
+					this.doc!.floating.push(f);
+					newIds.push(f.id);
+				}
+				this.setSelection(newIds, newIds[0] ?? null);
+			});
+			if (newIds[0]) this.ensureVisible(newIds[0]);
 			return;
 		}
-		const added = parseFragment(text);
-		if (!added.length) return;
-		await this.mutate(() => {
-			parent.collapsed = false;
-			parent.children.push(...added);
-			this.selectedId = added[0].id;
-		});
+		const lines = text.split(/\r?\n/).map((line) => line.trimEnd());
+		while (lines.length && lines[0].trim() === '') lines.shift();
+		while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
+		if (!lines.length) return;
+		if (lines.length === 1) {
+			lines[0] = lines[0].replace(/^[ \t]*[-*+][ \t]+/, '').trim();
+		} else {
+			for (let i = 0; i < lines.length; i++) lines[i] = lines[i].trim();
+		}
+		const clean = lines.join('<br>').trim();
+		if (!clean) return;
+		const pos = selFloat
+			? { x: selFloat.x + 28, y: selFloat.y + 28 }
+			: (this.lastPointerWorld ?? this.defaultFloatingPos());
+		await this.addFloatingNote(pos, clean);
 	}
 
 	private async paste() {
@@ -2350,7 +2570,15 @@ export class MindmapView extends TextFileView {
 			await this.insertPastedImage(img);
 			return;
 		}
-		const text = await navigator.clipboard.readText();
+		let text = '';
+		try {
+			text = await navigator.clipboard.readText();
+		} catch {
+			// Fall back to internal floating clipboard if clipboard read is unavailable.
+		}
+		if (!text && this.floatingClipboard) {
+			text = this.floatingClipboard.clipboardText;
+		}
 		await this.pasteText(text);
 	}
 
@@ -2380,7 +2608,7 @@ export class MindmapView extends TextFileView {
 			void fn();
 		};
 
-		if (sel || this.selectedLinkId) {
+		if (sel || this.isFloatingId(this.selectedId) || this.selectedLinkId) {
 			if (key === 'Escape') {
 				if (this.connecting) return run(() => this.cancelConnecting());
 				return run(() => this.deselect());
@@ -2393,8 +2621,9 @@ export class MindmapView extends TextFileView {
 			const k = key.toLowerCase();
 			if (k === 'z') return run(() => (e.shiftKey ? this.redo() : this.undo()));
 			if (k === 'y') return run(() => this.redo());
-			if (k === 'c' && sel) return run(() => this.copy(sel.id));
-			if (k === 'x' && sel) return run(() => this.cut(sel.id));
+			const targetId = sel?.id ?? (this.isFloatingId(this.selectedId) ? this.selectedId! : null);
+			if (k === 'c' && targetId) return run(() => this.copy(targetId));
+			if (k === 'x' && targetId) return run(() => this.cut(targetId));
 			if (k === 'v') return run(() => this.paste());
 			if (e.shiftKey && k === 'e' && (sel || this.isFloatingId(this.selectedId))) return run(() => this.openEmbedPicker());
 			if (e.shiftKey && k === 'l' && (sel || this.isFloatingId(this.selectedId))) {
@@ -2494,12 +2723,28 @@ export class MindmapView extends TextFileView {
 		this.applyCam();
 	}
 
+	private clearMarquee() {
+		if (!this.marquee) return;
+		const { pointerId, el } = this.marquee;
+		el.remove();
+		this.marquee = null;
+		this.pointers.delete(pointerId);
+		if (this.viewportEl.hasPointerCapture(pointerId)) {
+			try {
+				this.viewportEl.releasePointerCapture(pointerId);
+			} catch {
+				// ignore if capture was already released
+			}
+		}
+	}
+
 	private onPointerDown(e: PointerEvent) {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		if (this.editing) this.commitEdit();
-		if (target.closest('.mm-toggle') || target.closest('.mm-size-bar')) return;
+		if (target.closest('.mm-toggle') || target.closest('.mm-size-bar') || target.closest('.mm-todo-checkbox')) return;
 		if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+		if (Platform.isMacOS && e.button === 0 && e.ctrlKey) return;
 
 		const pt = this.toViewport(e);
 		this.lastPointerWorld = this.toWorld(pt);
@@ -2595,11 +2840,15 @@ export class MindmapView extends TextFileView {
 			};
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
-		} else {
+		} else if (e.button === 0) {
+			this.clearMarquee();
 			this.selectLink(null);
 			const el = this.viewportEl.createDiv({ cls: 'mm-marquee' });
 			el.hide();
 			this.marquee = { pointerId: e.pointerId, start: pt, additive: e.shiftKey || e.metaKey, base: new Set(this.selection), el, moved: false };
+		} else {
+			this.pointers.delete(e.pointerId);
+			return;
 		}
 		if (!onLink || !this.drag) this.viewportEl.setPointerCapture(e.pointerId);
 	}
@@ -2657,6 +2906,10 @@ export class MindmapView extends TextFileView {
 
 		const m = this.marquee;
 		if (m?.pointerId === e.pointerId) {
+			if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+				this.clearMarquee();
+				return;
+			}
 			if (!m.moved && Math.hypot(pt.x - m.start.x, pt.y - m.start.y) < 4) return;
 			m.moved = true;
 			const x = Math.min(pt.x, m.start.x);
@@ -2715,7 +2968,8 @@ export class MindmapView extends TextFileView {
 			if (this.viewportEl.hasPointerCapture(e.pointerId)) this.viewportEl.releasePointerCapture(e.pointerId);
 			const bd = this.bendDrag;
 			this.bendDrag = null;
-			if (bd.moved && e.type !== 'pointercancel') {
+			this.renderLinks();
+			if (bd.moved && e.type === 'pointerup') {
 				this.pushUndo(bd.snapshot);
 				this.requestSave();
 			}
@@ -2745,12 +2999,12 @@ export class MindmapView extends TextFileView {
 		if (d?.pointerId !== e.pointerId) return;
 		this.drag = null;
 		if (d.active) {
-			if (e.type === 'pointercancel') d.target = null;
+			if (e.type !== 'pointerup') d.target = null;
 			this.finishDrag(d);
 			return;
 		}
 		// Tap / click on a topic.
-		if (e.type === 'pointercancel') {
+		if (e.type !== 'pointerup') {
 			this.lastTap = { id: '', time: 0 };
 			return;
 		}
@@ -2859,8 +3113,9 @@ export class MindmapView extends TextFileView {
 			d.active = true;
 			d.origPos = { x: f.x, y: f.y };
 			d.snapshot = this.snapshot();
+			this.draggedFloatingId = f.id;
+			nv.el.addClass('is-dragging-floating');
 			this.viewportEl.addClass('is-dragging');
-			this.contentEl.addClass('mm-no-anim');
 			return true;
 		}
 
@@ -2920,6 +3175,9 @@ export class MindmapView extends TextFileView {
 				nv.el.style.transform = this.nodeTransform(p.x, p.y, p.h, 1);
 			}
 			this.renderLinks();
+			if (this.plugin.settings.avoidFloatingOverlap) {
+				this.scheduleLiveDragGapUpdate();
+			}
 			return;
 		}
 		if (d.kind === 'root') {
@@ -2975,8 +3233,84 @@ export class MindmapView extends TextFileView {
 		return best;
 	}
 
+	private scheduleLiveDragGapUpdate() {
+		if (this.liveDragLayoutFrame) return;
+		this.liveDragLayoutFrame = requestAnimationFrame(() => {
+			this.liveDragLayoutFrame = 0;
+			if (!this.drag?.active || this.drag.kind !== 'floating' || !this.doc) return;
+			if (!this.plugin.settings.avoidFloatingOverlap) return;
+
+			const visible = this.collectVisible(this.doc.roots);
+			const sizes = new Map<string, Size>();
+			for (const v of visible) {
+				const nv = this.views.get(v.node.id);
+				if (!nv) continue;
+				const prev = this.layout.get(v.node.id);
+				sizes.set(v.node.id, prev ? { w: prev.w, h: prev.h } : { w: nv.el.offsetWidth, h: nv.el.offsetHeight });
+			}
+
+			const obstacles: Obstacle[] = [];
+			for (const f of this.doc.floating) {
+				const nv = this.views.get(f.id);
+				if (!nv) continue;
+				const prev = this.layout.get(f.id);
+				const w = prev ? prev.w : nv.el.offsetWidth;
+				const h = prev ? prev.h : nv.el.offsetHeight;
+				obstacles.push({ id: f.id, x: f.x - w / 2, y: f.y, w, h });
+			}
+			if (obstacles.length === 0) return;
+
+			const baseLayout = layoutForest(this.doc.roots, (id) => sizes.get(id) ?? { w: 0, h: 0 }, this.layoutOptions());
+			const expanded = expandGapsForObstacles(this.doc.roots, baseLayout, obstacles, {
+				mode: this.layoutMode(),
+				kids: (n) => ((n as MindNode).collapsed ? [] : n.children),
+				prevActiveIds: this.activeObstacleIds,
+			});
+
+			if (expanded.signature === this.lastObstacleSig) return;
+
+			this.activeObstacleIds = expanded.activeIds;
+			this.lastObstacleSig = expanded.signature;
+
+			const nextLayout = expanded.layout;
+			for (const obs of obstacles) {
+				nextLayout.set(obs.id, { x: obs.x, y: obs.y, w: obs.w, h: obs.h, depth: 0, side: 1, branch: -1 });
+			}
+			this.layout = nextLayout;
+
+			for (const v of visible) {
+				const id = v.node.id;
+				const p = nextLayout.get(id);
+				const nv = this.views.get(id);
+				if (!p || !nv) continue;
+				nv.el.style.transform = this.nodeTransform(p.x, p.y, p.h, 1);
+				if (v.depth === 0) continue;
+				const path = this.edges.get(id);
+				const parentPlaced = nextLayout.get(p.edgeFrom ?? this.parents.get(id)!.id);
+				if (path && parentPlaced) {
+					this.setPath(path, this.edgePath(parentPlaced, p));
+				}
+			}
+			this.renderLinks();
+		});
+	}
+
 	private finishDrag(d: DragState) {
-		if (d.kind === 'floating' || d.kind === 'root') {
+		if (d.kind === 'floating') {
+			cancelAnimationFrame(this.liveDragLayoutFrame);
+			this.liveDragLayoutFrame = 0;
+			this.views.get(d.id)?.el.removeClass('is-dragging-floating');
+			this.draggedFloatingId = null;
+			this.viewportEl.removeClass('is-dragging');
+			this.contentEl.removeClass('mm-no-anim');
+			if (d.snapshot) {
+				this.pushUndo(d.snapshot);
+				this.requestSave();
+			}
+			void this.render(true);
+			return;
+		}
+		if (d.kind === 'root') {
 			this.viewportEl.removeClass('is-dragging');
 			this.contentEl.removeClass('mm-no-anim');
 			if (d.snapshot) {
@@ -3171,46 +3505,84 @@ export class MindmapView extends TextFileView {
 	}
 
 	private renderLinks() {
-		this.clearLinksSvg();
-		this.linkLabelsEl.empty();
-		this.linkViews.clear();
-		if (!this.doc) return;
+		if (!this.doc) {
+			this.clearLinksSvg();
+			this.linkLabelsEl.empty();
+			this.linkViews.clear();
+			return;
+		}
 
+		const seen = new Set<string>();
 		for (const link of this.doc.links) {
 			const geom = this.computeLinkGeometry(link);
 			if (!geom) continue;
+			seen.add(link.id);
+
 			const isSelected = this.selectedLinkId === link.id;
-			const group = this.linksEl.createSvg('g', { cls: isSelected ? ['mm-link-group', 'is-selected'] : 'mm-link-group' });
-			group.dataset.linkId = link.id;
+			const isDragLink =
+				(!!this.draggedFloatingId &&
+					(this.runtimeIdForStable(link.from) === this.draggedFloatingId ||
+						this.runtimeIdForStable(link.to) === this.draggedFloatingId)) ||
+				this.bendDrag?.linkId === link.id;
 
-			const hit = group.createSvg('path', { cls: 'mm-link-hit' });
-			hit.dataset.linkId = link.id;
-			hit.setAttribute('d', geom.d);
+			let lv = this.linkViews.get(link.id);
+			if (!lv || !lv.group.isConnected) {
+				if (lv) {
+					lv.group.remove();
+					lv.labelEl?.remove();
+				}
+				const group = this.linksEl.createSvg('g', { cls: 'mm-link-group' });
+				group.dataset.linkId = link.id;
 
-			const path = group.createSvg('path', { cls: 'mm-link-path' });
-			path.setAttribute('d', geom.d);
-			path.setAttribute('marker-end', isSelected ? 'url(#mm-link-arrow-selected)' : 'url(#mm-link-arrow)');
+				const hit = group.createSvg('path', { cls: 'mm-link-hit' });
+				hit.dataset.linkId = link.id;
 
-			let handle: SVGCircleElement | undefined;
+				const path = group.createSvg('path', { cls: 'mm-link-path' });
+
+				lv = { group, hit, path };
+				this.linkViews.set(link.id, lv);
+			}
+
+			lv.group.classList.toggle('is-selected', isSelected);
+			lv.group.classList.toggle('is-drag-link', isDragLink);
+
+			lv.hit.setAttribute('d', geom.d);
+			this.setPath(lv.path, geom.d);
+			lv.path.setAttribute('marker-end', isSelected ? 'url(#mm-link-arrow-selected)' : 'url(#mm-link-arrow)');
+
 			if (isSelected) {
-				handle = group.createSvg('circle', { cls: 'mm-link-handle' });
-				handle.dataset.linkId = link.id;
-				handle.setAttribute('cx', String(r1(geom.onCurveMid.x)));
-				handle.setAttribute('cy', String(r1(geom.onCurveMid.y)));
-				handle.setAttribute('r', '6');
+				if (!lv.handle || !lv.handle.isConnected) {
+					lv.handle = lv.group.createSvg('circle', { cls: 'mm-link-handle' });
+					lv.handle.dataset.linkId = link.id;
+					lv.handle.setAttribute('r', '6');
+				}
+				lv.handle.setAttribute('cx', String(r1(geom.onCurveMid.x)));
+				lv.handle.setAttribute('cy', String(r1(geom.onCurveMid.y)));
+			} else if (lv.handle) {
+				lv.handle.remove();
+				lv.handle = undefined;
 			}
 
-			let labelEl: HTMLDivElement | undefined;
 			if (link.label) {
-				labelEl = this.linkLabelsEl.createDiv({
-					cls: isSelected ? ['mm-link-label', 'is-selected'] : 'mm-link-label',
-					text: link.label,
-				});
-				labelEl.dataset.linkId = link.id;
-				labelEl.style.transform = `translate(${r1(geom.onCurveMid.x)}px, ${r1(geom.onCurveMid.y - (isSelected ? 18 : 0))}px) translate(-50%, -50%)`;
+				if (!lv.labelEl || !lv.labelEl.isConnected) {
+					lv.labelEl = this.linkLabelsEl.createDiv({ cls: 'mm-link-label' });
+					lv.labelEl.dataset.linkId = link.id;
+				}
+				if (lv.labelEl.textContent !== link.label) lv.labelEl.setText(link.label);
+				lv.labelEl.toggleClass('is-selected', isSelected);
+				lv.labelEl.toggleClass('is-drag-link', isDragLink);
+				lv.labelEl.style.transform = `translate(${r1(geom.onCurveMid.x)}px, ${r1(geom.onCurveMid.y - (isSelected ? 18 : 0))}px) translate(-50%, -50%)`;
+			} else if (lv.labelEl) {
+				lv.labelEl.remove();
+				lv.labelEl = undefined;
 			}
+		}
 
-			this.linkViews.set(link.id, { group, hit, path, handle, labelEl });
+		for (const [id, lv] of Array.from(this.linkViews)) {
+			if (seen.has(id)) continue;
+			lv.group.remove();
+			lv.labelEl?.remove();
+			this.linkViews.delete(id);
 		}
 
 		// Keep connecting preview path on top if active.
@@ -3231,6 +3603,15 @@ export class MindmapView extends TextFileView {
 			}
 			return;
 		}
+		const todoCb = t.closest('.mm-todo-checkbox') as HTMLElement | null;
+		if (todoCb && !this.editing) {
+			e.preventDefault();
+			e.stopPropagation();
+			const id = (todoCb.closest('.mm-node') as HTMLElement | null)?.dataset.id;
+			const idx = Number(todoCb.dataset.todoIndex);
+			if (id && Number.isInteger(idx)) void this.toggleTodo(id, idx);
+			return;
+		}
 		const a = t.closest('a');
 		if (!a || this.editing) return;
 		e.preventDefault();
@@ -3243,6 +3624,16 @@ export class MindmapView extends TextFileView {
 		} else if (href) {
 			window.open(href);
 		}
+	}
+
+	private async toggleTodo(id: string, lineIndex: number) {
+		const cur = this.getNodeText(id);
+		if (cur == null) return;
+		const next = toggleTodoLine(cur, lineIndex);
+		if (next === cur) return;
+		await this.mutate(() => {
+			this.setNodeText(id, next);
+		});
 	}
 
 	private onMouseOver(e: MouseEvent) {
@@ -3262,6 +3653,7 @@ export class MindmapView extends TextFileView {
 		const target = e.target as HTMLElement;
 		if (this.editing && target.closest('.is-editing')) return;
 		e.preventDefault();
+		this.clearMarquee();
 		const worldPt = this.toWorld(this.toViewport(e));
 		const menu = new Menu();
 
@@ -3320,6 +3712,10 @@ export class MindmapView extends TextFileView {
 				);
 			}
 			addSizeMenuItems(id);
+			menu.addSeparator();
+			menu.addItem((i) => i.setTitle('Copy as Markdown').setIcon('copy').onClick(() => this.copy(id)));
+			menu.addItem((i) => i.setTitle('Cut').setIcon('scissors').onClick(() => this.cut(id)));
+			menu.addItem((i) => i.setTitle('Paste').setIcon('clipboard-paste').onClick(() => this.paste()));
 			menu.addSeparator();
 			menu.addItem((i) =>
 				i.setTitle('Delete floating card').setIcon('trash-2').setWarning(true).onClick(() => this.deleteNode(id)),
@@ -3394,8 +3790,67 @@ export class MindmapView extends TextFileView {
 		menu.showAtMouseEvent(e);
 	}
 
-	// Public helpers for commands.
+	// Public helpers for commands and external integrations (e.g. Pi agent context).
 	get selected(): string | null {
 		return this.selectedId;
+	}
+
+	/**
+	 * Structured summary of the currently selected mindmap node(s), floating card(s),
+	 * or cross-link, suitable for AI/editor selection context (e.g. obsidian-pi).
+	 */
+	getSelection(): string {
+		if (!this.doc) return '';
+		const lines: string[] = [];
+
+		if (this.selectedLinkId) {
+			const link = this.doc.links.find((l) => l.id === this.selectedLinkId);
+			if (link) {
+				const fromId = this.runtimeIdForStable(link.from);
+				const toId = this.runtimeIdForStable(link.to);
+				const fromText = fromId ? this.getNodeText(fromId) ?? link.from : link.from;
+				const toText = toId ? this.getNodeText(toId) ?? link.to : link.to;
+				lines.push('Selected mindmap cross-link:');
+				lines.push(`- From: ${fromText}`);
+				lines.push(`- To: ${toText}`);
+				if (link.label) lines.push(`- Label: ${link.label}`);
+				return lines.join('\n');
+			}
+		}
+
+		const ids = this.selection.size ? Array.from(this.selection) : this.selectedId ? [this.selectedId] : [];
+		if (!ids.length) return '';
+
+		const pathOf = (id: string): string[] => {
+			const chain: string[] = [];
+			let cur = this.nodes.get(id);
+			while (cur) {
+				chain.unshift(cur.text || '(empty)');
+				cur = this.parents.get(cur.id) ?? undefined;
+			}
+			return chain;
+		};
+
+		lines.push(ids.length === 1 ? 'Selected mindmap node:' : `Selected mindmap nodes (${ids.length}):`);
+		for (const id of ids) {
+			const node = this.nodes.get(id);
+			if (node) {
+				const trail = pathOf(id);
+				const isRoot = this.isRootNode(node);
+				const prefix = isRoot ? '[Central topic]' : '[Topic]';
+				lines.push(`- ${prefix} ${node.text || '(empty)'}`);
+				if (trail.length > 1) lines.push(`  - Path: ${trail.join(' > ')}`);
+				if (node.children.length > 0) {
+					const kids = node.children.map((c) => c.text || '(empty)');
+					lines.push(`  - Direct children (${kids.length}): ${kids.join(' | ')}`);
+				}
+				continue;
+			}
+			const floating = this.floatings.get(id);
+			if (floating) {
+				lines.push(`- [Floating card] ${floating.text || '(empty)'}`);
+			}
+		}
+		return lines.join('\n');
 	}
 }

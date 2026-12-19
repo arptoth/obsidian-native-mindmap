@@ -12,6 +12,7 @@ const SECTIONS: [string, [string, string][]][] = [
 			['Shift Enter', 'Add sibling above'],
 			['Space', 'Edit topic (tap)'],
 			['F2', 'Edit topic'],
+			['Shift Enter', 'New line (while editing)'],
 			[`${MOD} Shift E`, 'Embed file'],
 			[`${MOD} Shift L`, 'Connect topic to another node'],
 			[`${MOD} B`, 'Bold (in topic or editor)'],

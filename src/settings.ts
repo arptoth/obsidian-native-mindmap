@@ -8,6 +8,7 @@ export interface MindmapSettings {
 	colorfulBranches: boolean;
 	showGrid: boolean;
 	maxNodeWidth: number;
+	avoidFloatingOverlap: boolean;
 	animations: boolean;
 	animationDuration: number;
 	wheelBehavior: 'pan' | 'zoom';
@@ -21,6 +22,7 @@ export const DEFAULT_SETTINGS: MindmapSettings = {
 	colorfulBranches: true,
 	showGrid: true,
 	maxNodeWidth: 260,
+	avoidFloatingOverlap: true,
 	animations: true,
 	animationDuration: 280,
 	wheelBehavior: 'pan',
@@ -76,6 +78,16 @@ export class MindmapSettingTab extends PluginSettingTab {
 						s.maxNodeWidth = v;
 						await save();
 					}),
+			);
+
+		new Setting(containerEl)
+			.setName('Avoid overlap with floating cards')
+			.setDesc('Automatically open vertical space between tree topics when a floating card is placed over them.')
+			.addToggle((t) =>
+				t.setValue(s.avoidFloatingOverlap).onChange(async (v) => {
+					s.avoidFloatingOverlap = v;
+					await save();
+				}),
 			);
 
 		new Setting(containerEl).setName('Appearance').setHeading();

@@ -243,3 +243,372 @@ export function layoutForest<T extends TreeNode>(
 
 	return out;
 }
+
+export interface Obstacle {
+	id: string;
+	/** Left edge in world coordinates. */
+	x: number;
+	/** Vertical center in world coordinates. */
+	y: number;
+	w: number;
+	h: number;
+}
+
+export interface ObstacleExpansionResult {
+	layout: Map<string, Placed>;
+	/** Set of obstacle IDs currently active (overlapping a tree), for hysteresis on the next frame. */
+	activeIds: Set<string>;
+	/** Deterministic signature of active gap assignments, used to detect when the tree needs an animated relayout during live drag. */
+	signature: string;
+}
+
+interface SubtreeBounds {
+	top: number;
+	bottom: number;
+}
+
+interface SiblingGroup {
+	key: string;
+	parentId: string;
+	depth: number;
+	side: 1 | -1;
+	siblings: TreeNode[];
+	groupTop: number;
+	groupBottom: number;
+}
+
+interface AssignedObstacle {
+	obs: Obstacle;
+	gapIndex: number;
+	shiftUp: number;
+	shiftDown: number;
+}
+
+/**
+ * Pure, deterministic two-pass gap expansion around floating obstacles.
+ * Overlap detection and slot assignment always run against the unmodified
+ * `baseLayout` to prevent oscillation during live drag.
+ */
+export function expandGapsForObstacles<T extends TreeNode>(
+	roots: T[],
+	baseLayout: Map<string, Placed>,
+	obstacles: Obstacle[],
+	opt: {
+		mode: LayoutMode;
+		kids?: (n: TreeNode) => TreeNode[];
+		prevActiveIds?: Set<string>;
+		enterMargin?: number;
+		exitMargin?: number;
+		gapPadding?: number;
+	},
+): ObstacleExpansionResult {
+	const cloneLayout = (): Map<string, Placed> => {
+		const copy = new Map<string, Placed>();
+		for (const [id, p] of baseLayout) copy.set(id, { ...p });
+		return copy;
+	};
+
+	if (obstacles.length === 0 || opt.mode === 'timeline') {
+		return { layout: cloneLayout(), activeIds: new Set(), signature: '' };
+	}
+
+	const enterMargin = opt.enterMargin ?? 6;
+	const exitMargin = opt.exitMargin ?? 18;
+	const gapPadding = opt.gapPadding ?? 16;
+	const kids = (n: TreeNode) => (opt.kids ? opt.kids(n) : n.children);
+
+	// Pass 1: compute unmodified subtree bounds and collect sibling groups from baseLayout.
+	const baseSubtree = new Map<string, SubtreeBounds>();
+	const groups: SiblingGroup[] = [];
+
+	const measureBase = (n: TreeNode): SubtreeBounds | null => {
+		const p = baseLayout.get(n.id);
+		if (!p) return null;
+		let top = p.y - p.h / 2;
+		let bottom = p.y + p.h / 2;
+		const visibleChildren: TreeNode[] = [];
+		for (const c of kids(n)) {
+			const cb = measureBase(c);
+			if (!cb) continue;
+			visibleChildren.push(c);
+			if (cb.top < top) top = cb.top;
+			if (cb.bottom > bottom) bottom = cb.bottom;
+		}
+		const bounds = { top, bottom };
+		baseSubtree.set(n.id, bounds);
+
+		if (visibleChildren.length > 0) {
+			const bySide = new Map<1 | -1, TreeNode[]>();
+			for (const c of visibleChildren) {
+				const side = baseLayout.get(c.id)!.side;
+				let list = bySide.get(side);
+				if (!list) {
+					list = [];
+					bySide.set(side, list);
+				}
+				list.push(c);
+			}
+			for (const [side, list] of bySide) {
+				list.sort((a, b) => baseLayout.get(a.id)!.y - baseLayout.get(b.id)!.y);
+				const first = baseLayout.get(list[0].id)!;
+				const last = baseLayout.get(list[list.length - 1].id)!;
+				groups.push({
+					key: `${n.id}:${side}`,
+					parentId: n.id,
+					depth: p.depth + 1,
+					side,
+					siblings: list,
+					groupTop: first.y - first.h / 2,
+					groupBottom: last.y + last.h / 2,
+				});
+			}
+		}
+		return bounds;
+	};
+
+	for (const root of roots) measureBase(root);
+
+	// Assign each obstacle to the deepest sibling group it overlaps in baseLayout.
+	const activeIds = new Set<string>();
+	const assignments = new Map<string, AssignedObstacle[]>();
+	const sigParts: string[] = [];
+	const halfPad = gapPadding / 2;
+
+	for (const obs of obstacles) {
+		const m = opt.prevActiveIds?.has(obs.id) ? exitMargin : enterMargin;
+		const obsLeft = obs.x - m;
+		const obsRight = obs.x + obs.w + m;
+		const obsTop = obs.y - obs.h / 2 - m;
+		const obsBottom = obs.y + obs.h / 2 + m;
+
+		let bestGroup: SiblingGroup | null = null;
+		let bestDist = Infinity;
+
+		for (const g of groups) {
+			if (obsBottom <= g.groupTop || obsTop >= g.groupBottom) continue;
+			const horizHit = g.siblings.some((s) => {
+				const sp = baseLayout.get(s.id)!;
+				return obsRight > sp.x && obsLeft < sp.x + sp.w;
+			});
+			if (!horizHit) continue;
+
+			const centerDist = Math.abs(obs.y - (g.groupTop + g.groupBottom) / 2);
+			if (
+				!bestGroup ||
+				g.depth > bestGroup.depth ||
+				(g.depth === bestGroup.depth && (centerDist < bestDist || (centerDist === bestDist && g.key < bestGroup.key)))
+			) {
+				bestGroup = g;
+				bestDist = centerDist;
+			}
+		}
+
+		if (!bestGroup) continue;
+		activeIds.add(obs.id);
+
+		const sibs = bestGroup.siblings;
+		let gapIndex = 0;
+		let shiftUp = 0;
+		let shiftDown = 0;
+
+		if (sibs.length === 1) {
+			const child = baseLayout.get(sibs[0].id)!;
+			const sub = baseSubtree.get(sibs[0].id)!;
+			if (obs.y <= child.y) {
+				gapIndex = 0;
+				shiftDown = Math.max(0, obs.y + obs.h / 2 + gapPadding - sub.top);
+			} else {
+				gapIndex = 1;
+				shiftUp = Math.max(0, sub.bottom - (obs.y - obs.h / 2 - gapPadding));
+			}
+		} else {
+			gapIndex = sibs.length;
+			for (let i = 0; i < sibs.length; i++) {
+				if (baseLayout.get(sibs[i].id)!.y >= obs.y) {
+					gapIndex = i;
+					break;
+				}
+			}
+			if (gapIndex === 0) {
+				const firstTop = baseSubtree.get(sibs[0].id)!.top;
+				shiftDown = Math.max(0, obs.y + obs.h / 2 + halfPad - firstTop);
+			} else if (gapIndex === sibs.length) {
+				const lastBottom = baseSubtree.get(sibs[sibs.length - 1].id)!.bottom;
+				shiftUp = Math.max(0, lastBottom - (obs.y - obs.h / 2 - halfPad));
+			} else {
+				const prevBottom = baseSubtree.get(sibs[gapIndex - 1].id)!.bottom;
+				const nextTop = baseSubtree.get(sibs[gapIndex].id)!.top;
+				shiftUp = Math.max(0, prevBottom - (obs.y - obs.h / 2 - halfPad));
+				shiftDown = Math.max(0, obs.y + obs.h / 2 + halfPad - nextTop);
+			}
+		}
+
+		let list = assignments.get(bestGroup.key);
+		if (!list) {
+			list = [];
+			assignments.set(bestGroup.key, list);
+		}
+		list.push({ obs, gapIndex, shiftUp, shiftDown });
+		sigParts.push(`${obs.id}:${bestGroup.parentId}:${gapIndex}:${Math.round(shiftUp)}:${Math.round(shiftDown)}`);
+	}
+
+	if (activeIds.size === 0) {
+		return { layout: cloneLayout(), activeIds, signature: '' };
+	}
+
+	// Pass 2: apply shifts and resolve sibling subtree collisions bottom-up.
+	const out = cloneLayout();
+
+	const shiftSubtree = (n: TreeNode, dy: number) => {
+		if (dy === 0) return;
+		const p = out.get(n.id);
+		if (!p) return;
+		p.y += dy;
+		for (const c of kids(n)) shiftSubtree(c, dy);
+	};
+
+	const currentSubtreeBounds = (n: TreeNode): SubtreeBounds => {
+		const p = out.get(n.id)!;
+		let top = p.y - p.h / 2;
+		let bottom = p.y + p.h / 2;
+		for (const c of kids(n)) {
+			if (!out.has(c.id)) continue;
+			const cb = currentSubtreeBounds(c);
+			if (cb.top < top) top = cb.top;
+			if (cb.bottom > bottom) bottom = cb.bottom;
+		}
+		return { top, bottom };
+	};
+
+	// Process deepest sibling groups first so parent groups see expanded child bounds.
+	groups.sort((a, b) => b.depth - a.depth || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+	const activeObstacles = obstacles
+		.filter((o) => activeIds.has(o.id))
+		.sort((a, b) => a.y - b.y || (a.id < b.id ? -1 : 1));
+
+	const separateSiblings = (g: SiblingGroup): boolean => {
+		const sibs = g.siblings;
+		let moved = false;
+		for (let k = 1; k < sibs.length; k++) {
+			const prevBase = baseSubtree.get(sibs[k - 1].id)!;
+			const nextBase = baseSubtree.get(sibs[k].id)!;
+			const minGap = Math.max(0, nextBase.top - prevBase.bottom);
+			const prevCur = currentSubtreeBounds(sibs[k - 1]);
+			const nextCur = currentSubtreeBounds(sibs[k]);
+			const overlap = prevCur.bottom + minGap - nextCur.top;
+			if (overlap <= 0) continue;
+
+			const downGrowth = Math.max(0, prevCur.bottom - prevBase.bottom);
+			const upGrowth = Math.max(0, nextBase.top - nextCur.top);
+			let pushUp = 0;
+			let pushDown = 0;
+			if (upGrowth > 0 && downGrowth === 0) {
+				pushUp = overlap;
+			} else if (downGrowth > 0 && upGrowth === 0) {
+				pushDown = overlap;
+			} else if (upGrowth + downGrowth > 0) {
+				pushUp = overlap * (upGrowth / (upGrowth + downGrowth));
+				pushDown = overlap - pushUp;
+			} else {
+				pushUp = overlap / 2;
+				pushDown = overlap / 2;
+			}
+
+			if (pushUp > 0) {
+				for (let j = 0; j < k; j++) shiftSubtree(sibs[j], -pushUp);
+			}
+			if (pushDown > 0) {
+				for (let j = k; j < sibs.length; j++) shiftSubtree(sibs[j], pushDown);
+			}
+			moved = true;
+		}
+		return moved;
+	};
+
+	const clearGroupObstacles = (g: SiblingGroup, obsList: Obstacle[]): boolean => {
+		const sibs = g.siblings;
+		let moved = false;
+		for (let k = 0; k < sibs.length; k++) {
+			const sp = out.get(sibs[k].id)!;
+			for (const obs of obsList) {
+				if (obs.x + obs.w <= sp.x || obs.x >= sp.x + sp.w) continue;
+				const sb = currentSubtreeBounds(sibs[k]);
+				const obsTop = obs.y - obs.h / 2 - halfPad;
+				const obsBot = obs.y + obs.h / 2 + halfPad;
+				if (sb.bottom > obsTop && sb.top < obsBot) {
+					const pushDown = obsBot - sb.top;
+					for (let j = k; j < sibs.length; j++) shiftSubtree(sibs[j], pushDown);
+					moved = true;
+				}
+			}
+		}
+		return moved;
+	};
+
+	for (const g of groups) {
+		const sibs = g.siblings;
+		const assigned = assignments.get(g.key);
+
+		if (assigned && assigned.length > 0) {
+			const deltas = new Array<number>(sibs.length).fill(0);
+
+			if (sibs.length === 1) {
+				let maxDown = 0;
+				let maxUp = 0;
+				for (const a of assigned) {
+					if (a.shiftDown > maxDown) maxDown = a.shiftDown;
+					if (a.shiftUp > maxUp) maxUp = a.shiftUp;
+				}
+				deltas[0] = maxDown >= maxUp ? maxDown : -maxUp;
+			} else {
+				const byGap = new Map<number, { shiftUp: number; shiftDown: number }>();
+				for (const a of assigned) {
+					const cur = byGap.get(a.gapIndex);
+					if (!cur) {
+						byGap.set(a.gapIndex, { shiftUp: a.shiftUp, shiftDown: a.shiftDown });
+					} else {
+						if (a.shiftUp > cur.shiftUp) cur.shiftUp = a.shiftUp;
+						if (a.shiftDown > cur.shiftDown) cur.shiftDown = a.shiftDown;
+					}
+				}
+				for (const [gapIdx, { shiftUp, shiftDown }] of byGap) {
+					if (gapIdx === 0) {
+						for (let k = 0; k < sibs.length; k++) deltas[k] += shiftDown;
+					} else if (gapIdx === sibs.length) {
+						for (let k = 0; k < sibs.length; k++) deltas[k] -= shiftUp;
+					} else {
+						for (let k = 0; k < gapIdx; k++) deltas[k] -= shiftUp;
+						for (let k = gapIdx; k < sibs.length; k++) deltas[k] += shiftDown;
+					}
+				}
+			}
+
+			for (let k = 0; k < sibs.length; k++) {
+				shiftSubtree(sibs[k], deltas[k]);
+			}
+
+			if (assigned.length > 1) {
+				const sortedObs = assigned.map((a) => a.obs).sort((a, b) => a.y - b.y || (a.id < b.id ? -1 : 1));
+				clearGroupObstacles(g, sortedObs);
+			}
+		}
+
+		separateSiblings(g);
+	}
+
+	// If multiple obstacles caused ancestor separation to nudge a node back into an obstacle, settle in at most 3 passes.
+	if (activeObstacles.length > 1) {
+		for (let iter = 0; iter < 3; iter++) {
+			let changed = false;
+			for (const g of groups) {
+				if (clearGroupObstacles(g, activeObstacles)) changed = true;
+				if (separateSiblings(g)) changed = true;
+			}
+			if (!changed) break;
+		}
+	}
+
+	sigParts.sort();
+	return { layout: out, activeIds, signature: sigParts.join('|') };
+}
