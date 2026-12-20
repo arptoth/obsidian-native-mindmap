@@ -52,6 +52,7 @@ import {
 } from './model';
 import { ShortcutsModal } from './shortcuts';
 import { hasTodoLines, parseTodoLines, toggleTodoLine } from './todos';
+import { fetchLinkPreview, findPreviewUrlInText, getCachedLinkPreview, type LinkPreviewData } from './linkPreview';
 
 export const VIEW_TYPE_MINDMAP = 'native-mindmap';
 
@@ -123,6 +124,7 @@ interface DragState {
 	snapshot?: Snapshot;
 	embedLink?: string | null;
 	youtubeUrl?: string | null;
+	linkUrl?: string | null;
 }
 
 interface LinkView {
@@ -390,7 +392,11 @@ export class MindmapView extends TextFileView {
 	private pinch: PinchState | null = null;
 	private pointers = new Map<number, Point>();
 	private lastPointerWorld: Point | null = null;
-	private lastTap: { id: string; time: number; embedLink?: string | null; youtubeUrl?: string | null } = { id: '', time: 0 };
+	private lastTap: { id: string; time: number; embedLink?: string | null; youtubeUrl?: string | null; linkUrl?: string | null } = {
+		id: '',
+		time: 0,
+	};
+	private lastLinkPreviews: boolean;
 	/** Keys typed while a new topic is being created, replayed into its editor. */
 	private editQueue: string | null = null;
 	private editQueueCommit = false;
@@ -406,6 +412,7 @@ export class MindmapView extends TextFileView {
 	constructor(leaf: WorkspaceLeaf, plugin: MindmapPlugin) {
 		super(leaf);
 		this.plugin = plugin;
+		this.lastLinkPreviews = plugin.settings.linkPreviews;
 		this.scope = new Scope(this.app.scope);
 		const inMindmap = (e: KeyboardEvent) => {
 			if (e.isComposing || !this.doc) return false;
@@ -629,6 +636,14 @@ export class MindmapView extends TextFileView {
 		this.contentEl.style.setProperty('--mm-dur', `${this.duration()}ms`);
 		this.contentEl.style.setProperty('--mm-max-width', `${s.maxNodeWidth}px`);
 		this.viewportEl.toggleClass('has-grid', s.showGrid);
+		if (this.lastLinkPreviews !== s.linkPreviews) {
+			this.lastLinkPreviews = s.linkPreviews;
+			for (const [id, nv] of this.views) {
+				if (this.editing?.id === id) continue;
+				nv.renderedText = null;
+				nv.pendingText = null;
+			}
+		}
 		this.applyCam();
 		this.invalidateAll();
 	}
@@ -764,11 +779,19 @@ export class MindmapView extends TextFileView {
 	}
 
 	private hasMediaContent(id: string, nv: NodeView): boolean {
-		if (nv.content.querySelector('img, .markdown-embed, .internal-embed, .pdf-embed, .mm-html-embed, .mm-yt-card, iframe')) {
+		if (
+			nv.content.querySelector(
+				'img, .markdown-embed, .internal-embed, .pdf-embed, .mm-html-embed, .mm-yt-card, .mm-og-card, iframe',
+			)
+		) {
 			return true;
 		}
 		const text = this.getNodeText(id) ?? '';
-		return /!\[\[|!\[[^\]]*\]\(/.test(text) || !!findYouTubeInText(text);
+		return (
+			/!\[\[|!\[[^\]]*\]\(/.test(text) ||
+			!!findYouTubeInText(text) ||
+			(this.plugin.settings.linkPreviews && !findYouTubeInText(text) && !!findPreviewUrlInText(text))
+		);
 	}
 
 	private applySizeState(id: string, nv: NodeView, size: CardSize | undefined) {
@@ -1105,11 +1128,12 @@ export class MindmapView extends TextFileView {
 		const first = tmp.firstElementChild;
 		const source = !isTodo && tmp.childElementCount === 1 && first?.tagName === 'P' ? first : tmp;
 		while (source.firstChild) nv.content.appendChild(source.firstChild);
+		const nodeId = nv.el.dataset.id ?? '';
 		this.renderHtmlEmbedPreviews(nv, text, seq);
 		this.renderYouTubePreview(nv, text);
+		this.renderLinkPreview(nv, nodeId, text, seq);
 		nv.content.toggleClass('is-empty', !text.trim());
 		nv.renderedText = text;
-		const nodeId = nv.el.dataset.id ?? '';
 		if (nodeId) this.applySizeState(nodeId, nv, this.getNodeSize(nodeId));
 		// Content finished after the last layout (or an embed loaded late): re-layout if the size changed.
 		const placed = this.layout.get(nodeId);
@@ -1214,6 +1238,76 @@ export class MindmapView extends TextFileView {
 		const badge = thumbWrap.createDiv({ cls: 'mm-yt-badge', text: 'YouTube' });
 		badge.setAttribute('aria-hidden', 'true');
 		nv.content.prepend(card);
+	}
+
+	private renderLinkPreview(nv: NodeView, id: string, text: string, seq: number) {
+		if (!this.plugin.settings.linkPreviews) return;
+		if (findYouTubeInText(text) || nv.content.querySelector('.mm-yt-card, .mm-html-embed')) return;
+		const url = findPreviewUrlInText(text);
+		if (!url) return;
+
+		const cached = getCachedLinkPreview(url);
+		if (cached) {
+			this.mountLinkPreviewCard(nv, id, cached);
+			return;
+		}
+		void fetchLinkPreview(url).then((data) => {
+			if (nv.renderSeq !== seq || !nv.el.isConnected || this.editing?.id === id) return;
+			this.mountLinkPreviewCard(nv, id, data);
+			this.scheduleRelayout();
+		});
+	}
+
+	private mountLinkPreviewCard(nv: NodeView, id: string, data: LinkPreviewData) {
+		nv.content.querySelectorAll('.mm-og-card').forEach((el) => el.remove());
+
+		const card = createDiv({ cls: 'mm-og-card' });
+		card.dataset.linkUrl = data.url;
+
+		if (data.image) {
+			const thumbWrap = card.createDiv({ cls: 'mm-og-thumb-wrap' });
+			const thumbImg = thumbWrap.createEl('img', {
+				cls: 'mm-og-thumb',
+				attr: {
+					src: data.image,
+					alt: '',
+					loading: 'lazy',
+					draggable: 'false',
+				},
+			});
+			thumbImg.addEventListener('load', () => this.scheduleRelayout());
+			thumbImg.addEventListener('error', () => {
+				thumbWrap.remove();
+				this.scheduleRelayout();
+			});
+		}
+
+		const meta = card.createDiv({ cls: 'mm-og-meta' });
+		const siteEl = meta.createDiv({ cls: 'mm-og-site' });
+		if (data.favicon) {
+			const faviconImg = siteEl.createEl('img', {
+				cls: 'mm-og-favicon',
+				attr: {
+					src: data.favicon,
+					alt: '',
+					loading: 'lazy',
+					draggable: 'false',
+				},
+			});
+			faviconImg.addEventListener('error', () => faviconImg.remove());
+		}
+		siteEl.createSpan({ cls: 'mm-og-domain', text: data.siteName || data.domain });
+
+		const titleText = data.title || data.domain;
+		if (titleText) {
+			meta.createDiv({ cls: 'mm-og-title', text: titleText });
+		}
+		if (data.description) {
+			meta.createDiv({ cls: 'mm-og-desc', text: data.description });
+		}
+
+		nv.content.prepend(card);
+		if (id) this.applySizeState(id, nv, this.getNodeSize(id));
 	}
 
 	private updateToggle(nv: NodeView, v: Visible) {
@@ -2837,6 +2931,7 @@ export class MindmapView extends TextFileView {
 				target: null,
 				embedLink: this.getEmbeddedLink(id, target),
 				youtubeUrl: this.getYouTubeUrl(id, target),
+				linkUrl: this.getLinkPreviewUrl(id, target),
 			};
 		} else if (panning) {
 			this.pan = { pointerId: e.pointerId, start: pt, cam: { ...this.cam }, moved: false };
@@ -3014,13 +3109,14 @@ export class MindmapView extends TextFileView {
 			this.lastTap.id === d.id &&
 			this.lastTap.embedLink === d.embedLink &&
 			this.lastTap.youtubeUrl === d.youtubeUrl &&
+			this.lastTap.linkUrl === d.linkUrl &&
 			now - this.lastTap.time < 350
 		) {
 			this.lastTap = { id: '', time: 0 };
-			if (!this.openNodeTarget(d.id, d.embedLink, d.youtubeUrl)) void this.startEdit(d.id, 'select');
+			if (!this.openNodeTarget(d.id, d.embedLink, d.youtubeUrl, d.linkUrl)) void this.startEdit(d.id, 'select');
 			return;
 		}
-		this.lastTap = { id: d.id, time: now, embedLink: d.embedLink, youtubeUrl: d.youtubeUrl };
+		this.lastTap = { id: d.id, time: now, embedLink: d.embedLink, youtubeUrl: d.youtubeUrl, linkUrl: d.linkUrl };
 		if (d.pointerType !== 'mouse' && d.wasSelected) void this.startEdit(d.id, 'end');
 		else this.ensureVisible(d.id);
 	}
@@ -3066,6 +3162,24 @@ export class MindmapView extends TextFileView {
 		return findYouTubeInText(text)?.url ?? null;
 	}
 
+	private getLinkPreviewUrl(id: string, target?: HTMLElement | null): string | null {
+		const nv = this.views.get(id);
+		const nodeText = this.getNodeText(id);
+		if (!nv || nodeText === undefined) return null;
+		if (target !== undefined) {
+			if (this.editing?.id === id) return null;
+			const card = target?.closest('.mm-og-card') as HTMLElement | null;
+			return card && nv.content.contains(card) && card.dataset.linkUrl ? card.dataset.linkUrl : null;
+		}
+		if (this.editing?.id !== id) {
+			const existing = nv.content.querySelector('.mm-og-card') as HTMLElement | null;
+			if (existing?.dataset.linkUrl) return existing.dataset.linkUrl;
+		}
+		if (!this.plugin.settings.linkPreviews) return null;
+		const text = this.editing?.id === id ? (nv.content.textContent ?? '') : nodeText;
+		return findPreviewUrlInText(text);
+	}
+
 	openSelectedEmbeddedFile(): boolean {
 		const id = this.editing?.id ?? this.selectedId;
 		return id ? this.openNodeTarget(id) : false;
@@ -3075,11 +3189,17 @@ export class MindmapView extends TextFileView {
 		id: string,
 		embedLink: string | null = this.getEmbeddedLink(id),
 		youtubeUrl: string | null = this.getYouTubeUrl(id),
+		linkUrl: string | null = this.getLinkPreviewUrl(id),
 	): boolean {
 		if (embedLink) return this.openEmbeddedFile(id, embedLink);
 		if (youtubeUrl) {
 			if (this.editing) this.commitEdit();
 			window.open(youtubeUrl, '_blank', 'noopener,noreferrer');
+			return true;
+		}
+		if (linkUrl) {
+			if (this.editing) this.commitEdit();
+			window.open(linkUrl, '_blank', 'noopener,noreferrer');
 			return true;
 		}
 		return false;
@@ -3710,6 +3830,16 @@ export class MindmapView extends TextFileView {
 						.setIcon('play')
 						.onClick(() => window.open(ytUrl, '_blank', 'noopener,noreferrer')),
 				);
+			} else if (this.plugin.settings.linkPreviews) {
+				const linkUrl = findPreviewUrlInText(this.getNodeText(id) ?? '');
+				if (linkUrl) {
+					menu.addItem((i) =>
+						i
+							.setTitle('Open link')
+							.setIcon('external-link')
+							.onClick(() => window.open(linkUrl, '_blank', 'noopener,noreferrer')),
+					);
+				}
 			}
 			addSizeMenuItems(id);
 			menu.addSeparator();
@@ -3739,6 +3869,16 @@ export class MindmapView extends TextFileView {
 						.setIcon('play')
 						.onClick(() => window.open(ytUrl, '_blank', 'noopener,noreferrer')),
 				);
+			} else if (this.plugin.settings.linkPreviews) {
+				const linkUrl = findPreviewUrlInText(this.getNodeText(id) ?? '');
+				if (linkUrl) {
+					menu.addItem((i) =>
+						i
+							.setTitle('Open link')
+							.setIcon('external-link')
+							.onClick(() => window.open(linkUrl, '_blank', 'noopener,noreferrer')),
+					);
+				}
 			}
 			if (node.children.length) {
 				menu.addItem((i) =>

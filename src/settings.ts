@@ -7,6 +7,7 @@ export interface MindmapSettings {
 	spacing: 'compact' | 'comfortable' | 'spacious';
 	colorfulBranches: boolean;
 	showGrid: boolean;
+	linkPreviews: boolean;
 	maxNodeWidth: number;
 	avoidFloatingOverlap: boolean;
 	animations: boolean;
@@ -21,6 +22,7 @@ export const DEFAULT_SETTINGS: MindmapSettings = {
 	spacing: 'comfortable',
 	colorfulBranches: true,
 	showGrid: true,
+	linkPreviews: true,
 	maxNodeWidth: 260,
 	avoidFloatingOverlap: true,
 	animations: true,
@@ -108,6 +110,16 @@ export class MindmapSettingTab extends PluginSettingTab {
 				await save();
 			}),
 		);
+
+		new Setting(containerEl)
+			.setName('Link preview cards')
+			.setDesc('Show Open Graph thumbnail and title cards for web links.')
+			.addToggle((t) =>
+				t.setValue(s.linkPreviews).onChange(async (v) => {
+					s.linkPreviews = v;
+					await save();
+				}),
+			);
 
 		new Setting(containerEl)
 			.setName('Animations')
