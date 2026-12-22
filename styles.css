@@ -329,6 +329,8 @@
 	border-radius: 10px;
 	border: 1.5px dashed color-mix(in srgb, var(--mm-branch) 65%, var(--text-muted));
 	background: color-mix(in srgb, var(--mm-branch) 6%, var(--background-primary));
+	font-weight: var(--font-normal, 400);
+	font-size: 0.94em;
 }
 
 .mm-node.mm-precondition:hover {
