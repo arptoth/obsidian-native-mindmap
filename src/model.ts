@@ -471,6 +471,64 @@ export function serializeDoc(doc: MindDoc): string {
 	return parts.join('\n') + '\n';
 }
 
+/**
+ * Compute the 1-based Markdown line number for every node, floating card, and
+ * cross-link in `doc`, mirroring `serializeDoc(doc)` exactly.
+ */
+export function computeDocLineNumbers(doc: MindDoc): Map<string, number> {
+	const lines = new Map<string, number>();
+	let lineNum = 1;
+
+	if (doc.frontmatter) {
+		lineNum += doc.frontmatter.split(/\r?\n/).length + 1;
+	}
+
+	const walkChildren = (nodes: MindNode[]) => {
+		for (const n of nodes) {
+			lines.set(n.id, lineNum);
+			lineNum++;
+			if (n.children.length) walkChildren(n.children);
+		}
+	};
+
+	if (doc.roots.length) {
+		doc.roots.forEach((root, idx) => {
+			if (idx > 0) lineNum++;
+			lines.set(root.id, lineNum);
+			lineNum++;
+			if (root.children.length) {
+				lineNum++;
+				walkChildren(root.children);
+			}
+		});
+	} else {
+		// serializeDoc emits a fallback `# Untitled` line when roots is empty.
+		lineNum++;
+	}
+
+	if (doc.floating.length) {
+		lineNum += 3; // blank line, `## Floating`, blank line
+		for (const f of doc.floating) {
+			lines.set(f.id, lineNum);
+			lineNum++;
+		}
+	}
+
+	if (doc.extra) {
+		lineNum += 1 + doc.extra.split(/\r?\n/).length;
+	}
+
+	if (doc.links.length) {
+		lineNum += 2; // blank line, `<!-- mm:links`
+		for (const l of doc.links) {
+			lines.set(l.id, lineNum);
+			lineNum++;
+		}
+	}
+
+	return lines;
+}
+
 /** Parse pasted text (a Markdown list or plain lines) into new nodes. */
 export function parseFragment(text: string): MindNode[] {
 	const root = createNode();

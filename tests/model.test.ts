@@ -3,6 +3,7 @@ import {
 	cloneFloating,
 	cloneLinks,
 	cloneTree,
+	computeDocLineNumbers,
 	countDescendants,
 	createFloatingNode,
 	createNode,
@@ -392,5 +393,122 @@ describe('helper utilities', () => {
 
 		const filtered = toMarkdownList([a], 0, new Set(['idA1']));
 		expect(filtered).toBe('- A <!-- mm:size=s k=v -->\n\t- A1 <!-- mm:id=idA1 -->');
+	});
+});
+
+describe('computeDocLineNumbers', () => {
+	it('matches the exact 1-based line in serializeDoc for a rich MindDoc', () => {
+		const md = [
+			'---',
+			'mindmap-plugin: basic',
+			'tags:',
+			'  - test',
+			'---',
+			'',
+			'# Root One <!-- mm:id=r1 pos=120,-45 size=l -->',
+			'',
+			'- Alpha <!-- mm:id=a1 size=s -->',
+			'\t- Nested A1',
+			'\t\t- Deep A1a',
+			'\t- Nested A2',
+			'- Beta <!-- mm:id=b1 -->',
+			'',
+			'# Root Two',
+			'',
+			'# Root Three <!-- mm:pos=400,200 -->',
+			'',
+			'- Gamma <!-- mm:id=g1 -->',
+			'',
+			'## Floating',
+			'',
+			'- ![[diagram.png]] <!-- mm:id=f1 pos=620,-180 size=l -->',
+			'- Note card <!-- mm:id=f2 pos=10,20 -->',
+			'',
+			'First extra line.',
+			'',
+			'Second extra paragraph.',
+			'',
+			'<!-- mm:links',
+			'r1 -> f1 : "quote \\"here\\" \\\\ slash" @bend=120,-40',
+			'a1 -> b1',
+			'g1 -> f2 : "cross"',
+			'-->',
+			'',
+		].join('\n');
+
+		const doc = parseDoc(md, 'Fallback');
+		const serialized = serializeDoc(doc);
+		expect(serialized).toBe(md);
+
+		const lines = serialized.split('\n');
+		const lineMap = computeDocLineNumbers(doc);
+
+		const lineAt = (id: string) => {
+			const num = lineMap.get(id);
+			expect(num).toBeDefined();
+			return { num: num!, text: lines[num! - 1] };
+		};
+
+		// Roots & nested children
+		const [root1, root2, root3] = doc.roots;
+		const [alpha, beta] = root1.children;
+		const [nestedA1, nestedA2] = alpha.children;
+		const [deepA1a] = nestedA1.children;
+		const [gamma] = root3.children;
+
+		expect(lineAt(root1.id)).toEqual({ num: 7, text: '# Root One <!-- mm:id=r1 pos=120,-45 size=l -->' });
+		expect(lineAt(alpha.id)).toEqual({ num: 9, text: '- Alpha <!-- mm:id=a1 size=s -->' });
+		expect(lineAt(nestedA1.id)).toEqual({ num: 10, text: '\t- Nested A1' });
+		expect(lineAt(deepA1a.id)).toEqual({ num: 11, text: '\t\t- Deep A1a' });
+		expect(lineAt(nestedA2.id)).toEqual({ num: 12, text: '\t- Nested A2' });
+		expect(lineAt(beta.id)).toEqual({ num: 13, text: '- Beta <!-- mm:id=b1 -->' });
+		expect(lineAt(root2.id)).toEqual({ num: 15, text: '# Root Two' });
+		expect(lineAt(root3.id)).toEqual({ num: 17, text: '# Root Three <!-- mm:pos=400,200 -->' });
+		expect(lineAt(gamma.id)).toEqual({ num: 19, text: '- Gamma <!-- mm:id=g1 -->' });
+
+		// Floating cards
+		expect(lineAt(doc.floating[0].id)).toEqual({
+			num: 23,
+			text: '- ![[diagram.png]] <!-- mm:id=f1 pos=620,-180 size=l -->',
+		});
+		expect(lineAt(doc.floating[1].id)).toEqual({
+			num: 24,
+			text: '- Note card <!-- mm:id=f2 pos=10,20 -->',
+		});
+
+		// Links inside <!-- mm:links ... -->
+		expect(lineAt(doc.links[0].id)).toEqual({
+			num: 31,
+			text: 'r1 -> f1 : "quote \\"here\\" \\\\ slash" @bend=120,-40',
+		});
+		expect(lineAt(doc.links[1].id)).toEqual({ num: 32, text: 'a1 -> b1' });
+		expect(lineAt(doc.links[2].id)).toEqual({ num: 33, text: 'g1 -> f2 : "cross"' });
+
+		// Every single entity is present and nothing extra
+		expect(lineMap.size).toBe(9 + 2 + 3);
+	});
+
+	it('handles minimal docs without frontmatter, extra, floating, or links, and empty roots', () => {
+		const simple = parseDoc('# Only Root\n\n- Child\n', 'Fallback');
+		const simpleLines = serializeDoc(simple).split('\n');
+		const simpleMap = computeDocLineNumbers(simple);
+		expect(simpleMap.get(simple.roots[0].id)).toBe(1);
+		expect(simpleLines[simpleMap.get(simple.roots[0].id)! - 1]).toBe('# Only Root');
+		expect(simpleMap.get(simple.roots[0].children[0].id)).toBe(3);
+		expect(simpleLines[simpleMap.get(simple.roots[0].children[0].id)! - 1]).toBe('- Child');
+
+		const emptyRootsDoc = {
+			frontmatter: '',
+			roots: [],
+			floating: [createFloatingNode('Lonely float', 10, 20, 'f1')],
+			links: [{ id: 'l1', from: 'f1', to: 'f1' }],
+			extra: '',
+		};
+		const emptyLines = serializeDoc(emptyRootsDoc).split('\n');
+		const emptyMap = computeDocLineNumbers(emptyRootsDoc);
+		expect(emptyLines[emptyMap.get(emptyRootsDoc.floating[0].id)! - 1]).toBe(
+			'- Lonely float <!-- mm:id=f1 pos=10,20 -->',
+		);
+		expect(emptyLines[emptyMap.get('l1')! - 1]).toBe('f1 -> f1');
 	});
 });

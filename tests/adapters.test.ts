@@ -2,11 +2,14 @@ import { describe, expect, it, spyOn } from 'bun:test';
 import { MockTFile, MockWorkspaceLeaf } from './obsidianMock';
 
 const {
+	PI_AGENT_VIEW_TYPE,
 	TimerRegistry,
 	patchCanvasInternals,
 	patchExplorerTitles,
 	patchLeafViewState,
+	patchPiAgentBadges,
 	patchPiAgentSelection,
+	refreshPiAgentBadges,
 	registerCanvasArrowScope,
 	safeAround,
 } = await import('../src/adapters');
@@ -273,5 +276,60 @@ describe('other adapter helpers', () => {
 		} finally {
 			warnSpy.mockRestore();
 		}
+	});
+});
+
+describe('patchPiAgentBadges & refreshPiAgentBadges', () => {
+	it('appends :L14 suffix and tooltip to pi-agent context badge and restores on cleanup', () => {
+		const file = new MockTFile('folder/TestMindmap.md') as unknown as import('obsidian').TFile & { name: string };
+		(file as { name: string }).name = 'TestMindmap.md';
+
+		const labelEl = { textContent: '' };
+		const attrs = new Map<string, string>();
+		const firstBadge = {
+			querySelector: (sel: string) => (sel === '.pi-agent-context-badge-label' ? labelEl : null),
+			setAttribute: (k: string, v: string) => attrs.set(k, v),
+		};
+		const rootEl = {
+			querySelector: (sel: string) =>
+				sel === '.pi-agent-context-badges > .pi-agent-context-badge' ? firstBadge : null,
+		};
+
+		class FakePiView {
+			plugin = { getCurrentContextFile: () => file };
+			toolBadgesEl = rootEl;
+			renderCount = 0;
+			renderToolBadges() {
+				this.renderCount++;
+				labelEl.textContent = file.name;
+				attrs.set('title', file.path);
+			}
+		}
+
+		const view = new FakePiView();
+		const app = {
+			workspace: {
+				getLeavesOfType: (t: string) => (t === PI_AGENT_VIEW_TYPE ? [{ view }] : []),
+			},
+		} as unknown as import('obsidian').App;
+
+		let currentBadge: { suffix: string; tooltip?: string } | null = { suffix: 'L14', tooltip: 'Branch A' };
+		const { patched, cleanup } = patchPiAgentBadges(app, () => currentBadge);
+		expect(patched).toBe(true);
+		expect(labelEl.textContent).toBe('TestMindmap.md:L14');
+		expect(attrs.get('title')).toBe('folder/TestMindmap.md:L14 — Branch A');
+
+		currentBadge = { suffix: 'L14-L19', tooltip: '2 selected: Branch A, Branch B' };
+		refreshPiAgentBadges(app);
+		expect(labelEl.textContent).toBe('TestMindmap.md:L14-L19');
+
+		currentBadge = null;
+		refreshPiAgentBadges(app);
+		expect(labelEl.textContent).toBe('TestMindmap.md');
+
+		cleanup();
+		currentBadge = { suffix: 'L99', tooltip: 'Ignored' };
+		view.renderToolBadges();
+		expect(labelEl.textContent).toBe('TestMindmap.md');
 	});
 });

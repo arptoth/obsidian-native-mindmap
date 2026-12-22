@@ -14,8 +14,11 @@ import {
 	TimerRegistry,
 	patchExplorerTitles,
 	patchLeafViewState,
+	patchPiAgentBadges,
 	patchPiAgentSelection,
+	refreshPiAgentBadges,
 	type ExplorerItem,
+	type MindmapSelectionBadge,
 	type PiAgentPluginLike,
 } from './adapters';
 import { FRONTMATTER_KEY } from './model';
@@ -36,6 +39,7 @@ export default class MindmapPlugin extends Plugin {
 	private markdownLeaves = new WeakMap<WorkspaceLeaf, string>();
 	private headerActions = new WeakMap<MarkdownView, HTMLElement>();
 	private piPatched = false;
+	private piBadgesPatched = false;
 	private timers = new TimerRegistry();
 	canvasMaps = new CanvasMindmaps(this);
 
@@ -120,14 +124,45 @@ export default class MindmapPlugin extends Plugin {
 	 * context without modifying `pi-agent` itself.
 	 */
 	private patchPiAgentSelection() {
-		if (this.piPatched) return;
-		const { patched, cleanup } = patchPiAgentSelection(this.app, (pi) => this.getActiveMindmapSelection(pi));
-		if (!patched) return;
-		this.piPatched = true;
-		this.register(() => {
-			cleanup();
-			this.piPatched = false;
-		});
+		if (!this.piPatched) {
+			const { patched, cleanup } = patchPiAgentSelection(this.app, (pi) => this.getActiveMindmapSelection(pi));
+			if (patched) {
+				this.piPatched = true;
+				this.register(() => {
+					cleanup();
+					this.piPatched = false;
+				});
+			}
+		}
+		if (!this.piBadgesPatched) {
+			const { patched, cleanup } = patchPiAgentBadges(this.app, (file) => this.getMindmapSelectionBadge(file));
+			if (patched) {
+				this.piBadgesPatched = true;
+				this.register(() => {
+					cleanup();
+					this.piBadgesPatched = false;
+					refreshPiAgentBadges(this.app);
+				});
+			}
+		}
+	}
+
+	notifySelectionChanged() {
+		this.patchPiAgentSelection();
+		refreshPiAgentBadges(this.app);
+	}
+
+	private getMindmapSelectionBadge(file: TFile): MindmapSelectionBadge | null {
+		const activeView = this.app.workspace.getActiveViewOfType(MindmapView);
+		if (activeView && activeView.file?.path === file.path) {
+			return activeView.getSelectionBadge();
+		}
+		for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE_MINDMAP)) {
+			if (leaf.view instanceof MindmapView && leaf.view.file?.path === file.path) {
+				return leaf.view.getSelectionBadge();
+			}
+		}
+		return null;
 	}
 
 	private getActiveMindmapSelection(pi?: PiAgentPluginLike): string {

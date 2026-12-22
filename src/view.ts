@@ -13,7 +13,7 @@ import {
 	setTooltip,
 } from 'obsidian';
 import type MindmapPlugin from './main';
-import { TimerRegistry } from './adapters';
+import { TimerRegistry, type MindmapSelectionBadge } from './adapters';
 import {
 	LAYOUTS,
 	normalizeLayout,
@@ -49,7 +49,7 @@ import { LinkRenderer } from './view/linkRenderer';
 import { EmbedFileModal, LinkLabelModal } from './view/modals';
 import { findDropTarget, resolveNavigationTarget, type NavDirection } from './view/navigation';
 import { NodeRenderer } from './view/nodeRenderer';
-import { formatSelectionSummary } from './view/selectionSummary';
+import { formatSelectionBadge, formatSelectionSummary } from './view/selectionSummary';
 import {
 	type BendDragState,
 	type ConnectState,
@@ -806,6 +806,7 @@ export class MindmapView extends TextFileView {
 		for (const id of next) this.views.get(id)?.el.addClass('is-selected');
 		this.selection = next;
 		this.anchorId = anchor;
+		this.plugin.notifySelectionChanged?.();
 	}
 
 	/** Selected topics without the ones already inside another selected branch. */
@@ -1894,6 +1895,7 @@ export class MindmapView extends TextFileView {
 		if (linkId) this.setSelection([], null);
 		this.selectedLinkId = linkId;
 		this.linkRenderer.render();
+		this.plugin.notifySelectionChanged?.();
 	}
 
 	private startConnecting(fromId: string) {
@@ -2193,5 +2195,9 @@ export class MindmapView extends TextFileView {
 
 	getSelection(): string {
 		return formatSelectionSummary(this.store, this.selection, this.selectedId, this.selectedLinkId);
+	}
+
+	getSelectionBadge(): MindmapSelectionBadge | null {
+		return formatSelectionBadge(this.store, this.selection, this.selectedId, this.selectedLinkId);
 	}
 }

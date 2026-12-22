@@ -11,8 +11,24 @@ export interface ExplorerItem {
 
 export interface PiAgentPluginLike {
 	getEditorSelection?: () => string;
+	getCurrentContextFile?: () => TFile | undefined;
 	graph?: { getActiveFile?: () => TFile | undefined };
 }
+
+export interface PiAgentViewLike {
+	plugin?: PiAgentPluginLike;
+	toolBadgesEl?: HTMLElement | null;
+	renderToolBadges?: () => void;
+}
+
+export interface MindmapSelectionBadge {
+	/** Short suffix appended to the filename badge, e.g. `L14` or `L14-L19`. */
+	suffix: string;
+	/** Optional richer tooltip describing the selected node(s) / link. */
+	tooltip?: string;
+}
+
+export const PI_AGENT_VIEW_TYPE = 'pi-agent-view';
 
 interface PluginManagerApp {
 	plugins?: {
@@ -99,6 +115,68 @@ export function patchPiAgentSelection(
 	);
 
 	return { patched: cleanup !== noop, cleanup };
+}
+
+/**
+ * Patch open `pi-agent-view` prototype's `renderToolBadges()` so the active-file
+ * context chip displays e.g. `TestMindmap.md:L14` when a mindmap node is selected.
+ */
+export function patchPiAgentBadges(
+	app: App,
+	getBadgeForFile: (file: TFile) => MindmapSelectionBadge | null,
+): { patched: boolean; cleanup: () => void } {
+	const leaves = app.workspace?.getLeavesOfType?.(PI_AGENT_VIEW_TYPE) ?? [];
+	const view = leaves.map((l) => l.view as unknown as PiAgentViewLike).find((v) => typeof v?.renderToolBadges === 'function');
+	if (!view) return { patched: false, cleanup: noop };
+
+	const proto = Object.getPrototypeOf(view) as PiAgentViewLike | null;
+	if (!proto || typeof proto.renderToolBadges !== 'function') return { patched: false, cleanup: noop };
+
+	const cleanup = safeAround(
+		proto,
+		{
+			renderToolBadges: (next) =>
+				function (this: PiAgentViewLike, ...args: unknown[]) {
+					const result = next.apply(this, args);
+					const contextFile = this.plugin?.getCurrentContextFile?.();
+					const root = this.toolBadgesEl;
+					if (contextFile && root) {
+						const info = getBadgeForFile(contextFile);
+						if (info?.suffix) {
+							const firstBadge = root.querySelector('.pi-agent-context-badges > .pi-agent-context-badge') as HTMLElement | null;
+							const labelEl = firstBadge?.querySelector('.pi-agent-context-badge-label') as HTMLElement | null;
+							if (firstBadge && labelEl && labelEl.textContent === contextFile.name) {
+								labelEl.textContent = `${contextFile.name}:${info.suffix}`;
+								if (info.tooltip) {
+									firstBadge.setAttribute('title', `${contextFile.path}:${info.suffix} — ${info.tooltip}`);
+								}
+							}
+						}
+					}
+					return result;
+				},
+		},
+		'pi-agent-view',
+	);
+
+	if (cleanup !== noop) {
+		refreshPiAgentBadges(app);
+	}
+	return { patched: cleanup !== noop, cleanup };
+}
+
+/**
+ * Trigger `renderToolBadges()` on all open `pi-agent-view` leaves so selection
+ * changes in a mindmap update the chat context badge live.
+ */
+export function refreshPiAgentBadges(app: App): void {
+	const leaves = app.workspace?.getLeavesOfType?.(PI_AGENT_VIEW_TYPE) ?? [];
+	for (const leaf of leaves) {
+		const view = leaf.view as unknown as PiAgentViewLike | undefined;
+		if (typeof view?.renderToolBadges === 'function') {
+			view.renderToolBadges();
+		}
+	}
 }
 
 /**

@@ -19,7 +19,7 @@ import {
 	toEditorText,
 	toggleMarkdownWrap,
 } from '../src/view/editorHelpers';
-import { formatSelectionSummary } from '../src/view/selectionSummary';
+import { formatSelectionBadge, formatSelectionSummary } from '../src/view/selectionSummary';
 import './obsidianMock';
 const { NodeRenderer } = await import('../src/view/nodeRenderer');
 
@@ -284,6 +284,39 @@ describe('editorHelpers & selectionSummary', () => {
 		expect(linkSummary).toContain('From: Child A');
 		expect(linkSummary).toContain('To: Float note');
 		expect(linkSummary).toContain('Label: relates');
+	});
+
+	it('formats line-number selection badges for single node, multi-select, floating card, and cross-link', () => {
+		const store = new DocumentStore();
+		const doc = makeDoc();
+		store.doc = doc;
+		store.reindex();
+
+		const root = doc.roots[0];
+		const [childA, childB] = root.children;
+		const f = doc.floating[0];
+
+		expect(formatSelectionBadge(store, new Set(), null, null)).toBeNull();
+		expect(formatSelectionBadge(store, new Set([root.id]), root.id, null)).toEqual({
+			suffix: 'L5',
+			tooltip: 'Root',
+		});
+		expect(formatSelectionBadge(store, new Set([childA.id]), childA.id, null)).toEqual({
+			suffix: 'L7',
+			tooltip: 'Child A',
+		});
+		expect(formatSelectionBadge(store, new Set([childA.id, childB.id]), childA.id, null)).toEqual({
+			suffix: 'L7-L9',
+			tooltip: '2 selected: Child A, Child B',
+		});
+		expect(formatSelectionBadge(store, new Set([f.id]), f.id, null)).toEqual({
+			suffix: 'L13',
+			tooltip: 'Float note',
+		});
+		expect(formatSelectionBadge(store, new Set(), null, 'l1')).toEqual({
+			suffix: 'L16',
+			tooltip: 'Link: Child A -> Float note',
+		});
 	});
 });
 
