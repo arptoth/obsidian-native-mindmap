@@ -323,6 +323,26 @@
 	background-color: revert;
 }
 
+/* Precondition nodes: dashed rounded rectangle box at any branch depth */
+.mm-node.mm-precondition {
+	padding: 7px 12px;
+	border-radius: 10px;
+	border: 1.5px dashed color-mix(in srgb, var(--mm-branch) 65%, var(--text-muted));
+	background: color-mix(in srgb, var(--mm-branch) 6%, var(--background-primary));
+}
+
+.mm-node.mm-precondition:hover {
+	background: color-mix(in srgb, var(--mm-branch) 11%, var(--background-primary));
+}
+
+.mm-node.mm-precondition::after {
+	border-radius: 14px;
+}
+
+.mm-node.mm-precondition > .mm-toggle {
+	top: 50%;
+}
+
 /* Selection ring */
 .mm-node::after {
 	content: '';

@@ -14,7 +14,9 @@ import {
 } from '../src/view/linkGeometry';
 import { findDropTarget, nearestInDirection, resolveNavigationTarget } from '../src/view/navigation';
 import {
+	PRECONDITION_TEMPLATE,
 	imageExtensionForMime,
+	isPreconditionText,
 	normalizeEditedText,
 	toEditorText,
 	toggleMarkdownWrap,
@@ -109,6 +111,28 @@ describe('DocumentStore', () => {
 
 		const visible = store.collectVisible();
 		expect(visible.map((v) => v.node.text)).toEqual(['Root', 'Child A', 'Child B']);
+	});
+
+	it('insertParentNode wraps a non-root node with a precondition parent and refuses roots', () => {
+		const store = new DocumentStore();
+		const doc = makeDoc();
+		store.doc = doc;
+		store.reindex();
+
+		const root = doc.roots[0];
+		const childA = root.children[0];
+		const grand = childA.children[0];
+
+		expect(store.insertParentNode(root.id, PRECONDITION_TEMPLATE)).toBeNull();
+
+		const pre = store.insertParentNode(childA.id, PRECONDITION_TEMPLATE);
+		expect(pre).not.toBeNull();
+		expect(pre!.text).toBe('**Preconditions:**<br>- [ ] Precondition 1');
+		expect(root.children[0]).toBe(pre!);
+		expect(pre!.children).toEqual([childA]);
+		expect(childA.children).toEqual([grand]);
+		expect(store.parents.get(pre!.id)).toBe(root);
+		expect(store.parents.get(childA.id)).toBe(pre!);
 	});
 });
 
@@ -265,6 +289,25 @@ describe('editorHelpers & selectionSummary', () => {
 		expect(toggleMarkdownWrap('**hello**', '*')).toBe('***hello***');
 		expect(imageExtensionForMime('image/jpeg')).toBe('jpg');
 		expect(imageExtensionForMime('application/octet-stream', 'diagram.webp')).toBe('webp');
+		expect(isPreconditionText(PRECONDITION_TEMPLATE)).toBe(true);
+		expect(isPreconditionText('Precondition:<br>- [ ] item')).toBe(true);
+		expect(isPreconditionText('Regular topic')).toBe(false);
+
+		const boxedChild: Placed = {
+			x: 160,
+			y: 20,
+			w: 80,
+			h: 30,
+			depth: 2,
+			side: 1,
+			branch: 0,
+			fromSide: 'right',
+			toSide: 'left',
+		};
+		expect(edgeAnchor(boxedChild, 'left', false, true)).toEqual({ x: 160, y: 20 });
+		expect(edgePath({ x: 0, y: 0, w: 100, h: 40, depth: 1, side: 1, branch: 0 }, boxedChild, false, true)).not.toContain(
+			'L 240',
+		);
 	});
 
 	it('formats node and cross-link selection summaries', () => {

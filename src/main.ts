@@ -375,6 +375,7 @@ export default class MindmapPlugin extends Plugin {
 		viewCommand('collapse-all', 'Collapse all topics', (v) => v.collapseAll());
 		viewCommand('add-child', 'Add child topic', (v) => v.selected && v.addTopic(v.selected));
 		viewCommand('add-sibling', 'Add sibling topic', (v) => v.selected && v.addSibling(v.selected));
+		viewCommand('add-preconditions', 'Add preconditions to selected topic', (v) => v.selected && v.addPreconditions(v.selected));
 		viewCommand('add-central-topic', 'Add new central topic', (v) => v.addCentralTopic());
 		viewCommand('add-floating-note', 'Add floating note', (v) => v.addFloatingNote());
 		viewCommand('add-floating-embed', 'Add floating image / embed', (v) => v.addFloatingEmbed());

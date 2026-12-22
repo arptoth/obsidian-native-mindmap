@@ -9,6 +9,7 @@ import {
 } from '../layout';
 import type { MindDoc, MindNode } from '../model';
 import type { DocumentStore } from './documentStore';
+import { isPreconditionText } from './editorHelpers';
 import { dotPath, edgeAnchor, edgePath, nodeTransform } from './linkGeometry';
 import type { NodeView, Visible } from './types';
 
@@ -161,7 +162,9 @@ export class LayoutAnimator {
 			const parentId = p.edgeFrom ?? this.host.store.parents.get(id)?.id;
 			const parentPlaced = parentId ? layout.get(parentId) : undefined;
 			if (path && parentPlaced) {
-				setSvgPath(path, edgePath(parentPlaced, p));
+				const parentBoxed = parentId ? isPreconditionText(this.host.store.getNodeText(parentId) ?? '') : false;
+				const childBoxed = isPreconditionText(v.node.text);
+				setSvgPath(path, edgePath(parentPlaced, p, parentBoxed, childBoxed));
 			}
 		}
 		if (includeFloating) {

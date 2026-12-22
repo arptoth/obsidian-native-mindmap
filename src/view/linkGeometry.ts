@@ -7,14 +7,15 @@ export function nodeTransform(x: number, yCenter: number, h: number, scale: numb
 }
 
 /** Point on a topic's box where an edge attaches on `side`. */
-export function edgeAnchor(p: Placed, side: Side, outgoing: boolean): Point {
+export function edgeAnchor(p: Placed, side: Side, outgoing: boolean, boxed = false): Point {
+	const useUnderline = p.depth >= 2 && !boxed;
 	const inset = p.depth === 0 ? (outgoing ? 12 : 0) : p.depth === 1 ? 3 : 0;
 	const underlineY = Math.round(p.y - p.h / 2) + p.h - 1;
 	switch (side) {
 		case 'left':
-			return { x: p.x + inset, y: p.depth >= 2 ? underlineY : p.y };
+			return { x: p.x + inset, y: useUnderline ? underlineY : p.y };
 		case 'right':
-			return { x: p.x + p.w - inset, y: p.depth >= 2 ? underlineY : p.y };
+			return { x: p.x + p.w - inset, y: useUnderline ? underlineY : p.y };
 		case 'top':
 			return { x: p.x + p.w / 2, y: p.y - p.h / 2 + inset };
 		case 'bottom':
@@ -22,11 +23,11 @@ export function edgeAnchor(p: Placed, side: Side, outgoing: boolean): Point {
 	}
 }
 
-export function edgePath(parent: Placed, child: Placed): string {
+export function edgePath(parent: Placed, child: Placed, parentBoxed = false, childBoxed = false): string {
 	const fromSide = child.fromSide ?? 'right';
 	const toSide = child.toSide ?? 'left';
-	const a = edgeAnchor(parent, fromSide, true);
-	const b = edgeAnchor(child, toSide, false);
+	const a = edgeAnchor(parent, fromSide, true, parentBoxed);
+	const b = edgeAnchor(child, toSide, false, childBoxed);
 	const dx = Math.abs(b.x - a.x);
 	const dy = Math.abs(b.y - a.y);
 	const ctrl = (pt: Point, side: Side): Point => {
@@ -44,7 +45,7 @@ export function edgePath(parent: Placed, child: Placed): string {
 	const c1 = ctrl(a, fromSide);
 	const c2 = ctrl(b, toSide);
 	let d = `M ${r1(a.x)} ${r1(a.y)} C ${r1(c1.x)} ${r1(c1.y)} ${r1(c2.x)} ${r1(c2.y)} ${r1(b.x)} ${r1(b.y)}`;
-	if (child.depth >= 2 && (toSide === 'left' || toSide === 'right')) {
+	if (child.depth >= 2 && !childBoxed && (toSide === 'left' || toSide === 'right')) {
 		const endX = toSide === 'left' ? child.x + child.w : child.x;
 		d += ` L ${r1(endX)} ${r1(b.y)}`;
 	} else {

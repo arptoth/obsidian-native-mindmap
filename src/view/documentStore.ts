@@ -6,6 +6,7 @@ import {
 	cloneFloating,
 	cloneLinks,
 	cloneTree,
+	createNode,
 	shortId,
 } from '../model';
 import type { Snapshot, Visible } from './types';
@@ -135,6 +136,24 @@ export class DocumentStore {
 			cur = p;
 		}
 		return this.doc.roots[0];
+	}
+
+	/**
+	 * Insert a new parent node directly between a non-root node and its current parent,
+	 * moving the target node (with its subtree) as the sole child of the new parent.
+	 * Returns the created parent node, or null if `id` is missing or is a central (root) node.
+	 */
+	insertParentNode(id: string, text: string): MindNode | null {
+		const node = this.nodes.get(id);
+		const parent = this.parents.get(id);
+		if (!node || !parent) return null;
+		const idx = parent.children.indexOf(node);
+		if (idx < 0) return null;
+		const wrapper = createNode(text);
+		wrapper.children.push(node);
+		parent.children.splice(idx, 1, wrapper);
+		this.reindex();
+		return wrapper;
 	}
 
 	pruneOrphanLinks(selectedLinkId: string | null): string | null {

@@ -61,6 +61,14 @@ export function imageExtensionForMime(mime: string, name?: string): string {
 	return map[mime.toLowerCase()] ?? 'png';
 }
 
+export const PRECONDITION_TEMPLATE = '**Preconditions:**<br>- [ ] Precondition 1';
+
+const PRECONDITION_TEXT_RE = /^\s*(?:\*\*|__)?preconditions?\s*:(?:\*\*|__)?(?:\s|<br\s*\/?>|\r?\n|$)/i;
+
+export function isPreconditionText(text: string): boolean {
+	return PRECONDITION_TEXT_RE.test(text);
+}
+
 export function extractClipboardImage(data: DataTransfer | null): File | null {
 	if (!data) return null;
 	if (data.items) {

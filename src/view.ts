@@ -41,7 +41,7 @@ import { findYouTubeInText } from './youtube';
 import { CameraController } from './view/cameraController';
 import { ClipboardController } from './view/clipboardController';
 import { DocumentStore } from './view/documentStore';
-import { extractClipboardImage, toggleMarkdownWrap } from './view/editorHelpers';
+import { PRECONDITION_TEMPLATE, extractClipboardImage, isPreconditionText, toggleMarkdownWrap } from './view/editorHelpers';
 import { InlineEditor } from './view/inlineEditor';
 import { LayoutAnimator, setSvgPath } from './view/layoutAnimator';
 import { boxEdgePoint, computeLinkGeometry, defaultCurveControl, nodeTransform } from './view/linkGeometry';
@@ -649,6 +649,7 @@ export class MindmapView extends TextFileView {
 			el.toggleClass('mm-d1', v.depth === 1);
 			el.toggleClass('mm-dn', v.depth >= 2);
 			el.toggleClass('mm-floating', false);
+			el.toggleClass('mm-precondition', v.depth > 0 && isPreconditionText(v.node.text));
 			el.toggleClass('is-selected', this.selection.has(id));
 			el.style.setProperty('--mm-branch', this.branchColor(v));
 			this.updateToggle(nv, v);
@@ -669,6 +670,7 @@ export class MindmapView extends TextFileView {
 			el.toggleClass('mm-d1', false);
 			el.toggleClass('mm-dn', false);
 			el.toggleClass('mm-floating', true);
+			el.toggleClass('mm-precondition', isPreconditionText(f.text));
 			el.toggleClass('is-selected', this.selection.has(id));
 			nv.toggle.toggleClass('is-hidden', true);
 			this.nodeRenderer.applySizeState(id, nv, f.size);
@@ -950,6 +952,22 @@ export class MindmapView extends TextFileView {
 			this.inlineEditor.editQueue = null;
 			this.inlineEditor.editQueueCommit = false;
 		}
+	}
+
+	async addPreconditions(id: string) {
+		await this.settle();
+		if (!this.doc) return;
+		const node = this.store.nodes.get(id);
+		const parent = this.store.parents.get(id);
+		if (!node || !parent) return;
+		let createdId: string | null = null;
+		await this.mutate(() => {
+			const created = this.store.insertParentNode(id, PRECONDITION_TEMPLATE);
+			if (!created) return false;
+			createdId = created.id;
+			this.selectedId = created.id;
+		});
+		if (createdId) await this.startEdit(createdId, 'end');
 	}
 
 	async addSibling(id: string, before = false) {
@@ -2140,6 +2158,9 @@ export class MindmapView extends TextFileView {
 			menu.addItem((i) => i.setTitle('Add child').setIcon('corner-down-right').onClick(() => this.addTopic(id)));
 			if (!isRoot) {
 				menu.addItem((i) => i.setTitle('Add sibling').setIcon('plus').onClick(() => this.addSibling(id)));
+				menu.addItem((i) =>
+					i.setTitle('Add preconditions').setIcon('list-checks').onClick(() => this.addPreconditions(id)),
+				);
 			}
 			menu.addItem((i) => i.setTitle('Edit').setIcon('pencil').onClick(() => this.startEdit(id, 'select')));
 			menu.addItem((i) => i.setTitle('Embed file').setIcon('paperclip').onClick(() => this.openEmbedPicker()));
