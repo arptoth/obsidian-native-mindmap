@@ -11,8 +11,13 @@
  * relies on (checked against Obsidian 1.14).
  */
 import { Menu, Platform, type View, type WorkspaceLeaf } from 'obsidian';
-import { around } from 'monkey-around';
 import type MindmapPlugin from './main';
+import {
+	TimerRegistry,
+	patchCanvasInternals,
+	registerCanvasArrowScope,
+	type ScopeInternal,
+} from './adapters';
 import { LAYOUTS, layoutTree, normalizeLayout, type LayoutMode, type Placed, type Side } from './layout';
 
 export interface CanvasNode {
@@ -76,12 +81,6 @@ export interface Canvas {
 
 type CanvasView = View & { canvas?: Canvas };
 
-interface ScopeInternal {
-	keys: unknown[] & { remove(item: unknown): void };
-	register(modifiers: string[], key: string, func: (e: KeyboardEvent) => boolean | undefined): unknown;
-	unregister(handler: unknown): void;
-}
-
 interface DragSession {
 	/** Cards being dragged, with their start position and the branch that follows them. */
 	leaders: Map<CanvasNode, { x: number; y: number; followers: { node: CanvasNode; x: number; y: number }[]; inMap: boolean }>;
@@ -105,13 +104,12 @@ const edgeKind = (e: CanvasEdge) => (e.unknownData ?? e.getData()).mindmap as bo
 const randomId = () => Array.from({ length: 16 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
 
 export class CanvasMindmaps {
-	private attached = new WeakMap<Canvas, () => void>();
-	private allCleanups = new Set<() => void>();
-	private anims = new WeakMap<object, number>();
-	private fallbacks = new WeakMap<object, number>();
+	private attached = new Map<Canvas, () => void>();
+	private canvasTimers = new Map<Canvas, TimerRegistry>();
+	private anims = new Map<object, { raf: number; fallback: ReturnType<typeof globalThis.setTimeout> | undefined; canvas: Canvas }>();
 	private drags = new WeakMap<Canvas, DragSession>();
 	/** Cards created by a shortcut that may still be empty. */
-	private pendingNew = new Map<CanvasNode, number>();
+	private pendingNew = new Map<CanvasNode, { created: number; canvas: Canvas }>();
 	/** Where cards are animating to, so ordering never reads a mid-flight position. */
 	private heading = new WeakMap<CanvasNode, { x: number; y: number }>();
 
@@ -119,58 +117,123 @@ export class CanvasMindmaps {
 		return this.heading.get(n) ?? { x: n.x, y: n.y };
 	}
 
+	private schedule(canvas: Canvas, fn: () => void, ms: number): ReturnType<typeof globalThis.setTimeout> | undefined {
+		if (!this.attached.has(canvas)) return undefined;
+		const reg = this.canvasTimers.get(canvas);
+		if (!reg) return undefined;
+		return reg.setTimeout(() => {
+			if (!this.attached.has(canvas)) return;
+			fn();
+		}, ms);
+	}
+
+	private cancelTimer(canvas: Canvas, id: ReturnType<typeof globalThis.setTimeout> | undefined) {
+		if (id === undefined) return;
+		const reg = this.canvasTimers.get(canvas);
+		if (reg) reg.clearTimeout(id);
+		else globalThis.clearTimeout(id);
+	}
+
+	private scheduleRaf(canvas: Canvas, fn: FrameRequestCallback): number {
+		if (!this.attached.has(canvas)) return 0;
+		const reg = this.canvasTimers.get(canvas);
+		if (reg) {
+			return reg.requestAnimationFrame((time) => {
+				if (!this.attached.has(canvas)) return;
+				fn(time);
+			});
+		}
+		return typeof globalThis.requestAnimationFrame === 'function' ? globalThis.requestAnimationFrame(fn) : 0;
+	}
+
+	private cancelRaf(canvas: Canvas, id: number | undefined) {
+		if (!id) return;
+		const reg = this.canvasTimers.get(canvas);
+		if (reg) reg.cancelAnimationFrame(id);
+		else if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(id);
+	}
+
+	private clearCanvasResources(canvas: Canvas) {
+		const reg = this.canvasTimers.get(canvas);
+		if (reg) {
+			reg.clearAll();
+			this.canvasTimers.delete(canvas);
+		}
+		for (const [key, entry] of Array.from(this.anims)) {
+			if (entry.canvas === canvas) {
+				this.cancelRaf(canvas, entry.raf);
+				this.cancelTimer(canvas, entry.fallback);
+				this.anims.delete(key);
+			}
+		}
+		const drag = this.drags.get(canvas);
+		if (drag) {
+			this.setDropTarget(drag, null);
+			this.drags.delete(canvas);
+		}
+		for (const [node, meta] of Array.from(this.pendingNew)) {
+			if (meta.canvas === canvas) this.pendingNew.delete(node);
+		}
+	}
+
 	constructor(private plugin: MindmapPlugin) {}
 
 	// ─── Lifecycle ─────────────────────────────────────────────────────────────
 
 	attachAll() {
-		for (const leaf of this.plugin.app.workspace.getLeavesOfType('canvas')) this.attach(leaf);
+		const activeCanvases = new Set<Canvas>();
+		for (const leaf of this.plugin.app.workspace.getLeavesOfType('canvas')) {
+			const canvas = (leaf.view as CanvasView).canvas;
+			if (canvas) activeCanvases.add(canvas);
+			this.attach(leaf);
+		}
+		// Prune canvases whose leaves were closed or switched away.
+		for (const [canvas, cleanup] of Array.from(this.attached)) {
+			if (!activeCanvases.has(canvas)) cleanup();
+		}
 	}
 
 	detachAll() {
-		for (const cleanup of this.allCleanups) cleanup();
-		this.allCleanups.clear();
+		for (const cleanup of Array.from(this.attached.values())) cleanup();
+		this.attached.clear();
+		for (const reg of Array.from(this.canvasTimers.values())) reg.clearAll();
+		this.canvasTimers.clear();
+		for (const entry of Array.from(this.anims.values())) {
+			this.cancelRaf(entry.canvas, entry.raf);
+			this.cancelTimer(entry.canvas, entry.fallback);
+		}
+		this.anims.clear();
+		this.pendingNew.clear();
 	}
 
 	private attach(leaf: WorkspaceLeaf) {
 		const canvas = (leaf.view as CanvasView).canvas;
 		if (!canvas || this.attached.has(canvas)) return;
 
+		this.canvasTimers.set(canvas, new TimerRegistry());
+
 		const onKey = (e: KeyboardEvent) => this.onKeydown(canvas, e);
 		canvas.wrapperEl.addEventListener('keydown', onKey, true);
-		const onPointerUp = () => window.setTimeout(() => this.sweepEmpty(canvas), 0);
+		const onPointerUp = () => this.schedule(canvas, () => this.sweepEmpty(canvas), 0);
 		canvas.wrapperEl.addEventListener('pointerup', onPointerUp, true);
 
 		// Canvas binds bare arrows to "nudge selection" in its view scope. Put our
 		// handlers first: inside a mindmap arrows move the selection between topics,
 		// anywhere else we hand over to the native nudge.
 		const scope = (leaf.view as unknown as { scope?: ScopeInternal }).scope;
-		const arrowHandlers: unknown[] = [];
-		if (scope?.keys) {
-			for (const [key, dir] of [
-				['ArrowUp', 'up'],
-				['ArrowDown', 'down'],
-				['ArrowLeft', 'left'],
-				['ArrowRight', 'right'],
-			] as const) {
-				const h = scope.register([], key, (e: KeyboardEvent) => {
-					const t = e.target as HTMLElement | null;
-					if (t?.isContentEditable || t?.closest?.('input, textarea')) return undefined;
-					const node = this.selectedNode(canvas);
-					if (this.plugin.settings.canvasMode && node && !node.isEditing && this.isInMap(canvas, node)) {
-						const target = this.nearest(canvas, node, key);
-						if (target) canvas.selectOnly(target);
-						return false;
-					}
-					e.preventDefault();
-					canvas.nudgeSelection?.(e, dir);
-					return false;
-				});
-				scope.keys.remove(h);
-				scope.keys.unshift(h);
-				arrowHandlers.push(h);
+		const unregisterArrows = registerCanvasArrowScope(scope, (key, dir, e) => {
+			const t = e.target as HTMLElement | null;
+			if (t?.isContentEditable || t?.closest?.('input, textarea')) return undefined;
+			const node = this.selectedNode(canvas);
+			if (this.plugin.settings.canvasMode && node && !node.isEditing && this.isInMap(canvas, node)) {
+				const target = this.nearest(canvas, node, key);
+				if (target) canvas.selectOnly(target);
+				return false;
 			}
-		}
+			e.preventDefault();
+			canvas.nudgeSelection?.(e, dir);
+			return false;
+		});
 
 		// Text cards are edited inside an iframe: watch for those editors to catch
 		// Tab / Enter while typing, and to tidy up when editing ends.
@@ -179,30 +242,39 @@ export class CanvasMindmaps {
 			if (editors.has(iframe)) return;
 			const node = this.nodeForElement(canvas, iframe);
 			if (!node) return;
+			let detachWin: (() => void) | null = null;
 			const bind = () => {
+				detachWin?.();
+				detachWin = null;
 				const win = iframe.contentWindow;
 				if (!win) return;
 				const handler = (e: KeyboardEvent) => this.onEditorKeydown(canvas, node, e);
 				win.addEventListener('keydown', handler, true);
-				editors.set(iframe, () => win.removeEventListener('keydown', handler, true));
+				detachWin = () => win.removeEventListener('keydown', handler, true);
 			};
+			const onLoad = () => bind();
 			bind();
-			iframe.addEventListener('load', () => {
-				editors.get(iframe)?.();
-				editors.delete(iframe);
-				bind();
+			iframe.addEventListener('load', onLoad);
+			editors.set(iframe, () => {
+				iframe.removeEventListener('load', onLoad);
+				detachWin?.();
+				detachWin = null;
 			});
 		};
+		const isHtmlElement = (n: Node): n is HTMLElement =>
+			typeof (n as { instanceOf?: (ctor: unknown) => boolean }).instanceOf === 'function'
+				? (n as unknown as { instanceOf(ctor: unknown): boolean }).instanceOf(HTMLElement)
+				: typeof HTMLElement !== 'undefined' && n instanceof HTMLElement;
 		const observer = new MutationObserver((records) => {
 			for (const r of records) {
 				r.addedNodes.forEach((n) => {
-					if (n.instanceOf(HTMLElement)) {
+					if (isHtmlElement(n)) {
 						if (n.tagName === 'IFRAME') hookIframe(n as HTMLIFrameElement);
 						n.querySelectorAll?.('iframe').forEach((f) => hookIframe(f));
 					}
 				});
 				r.removedNodes.forEach((n) => {
-					if (!(n.instanceOf(HTMLElement))) return;
+					if (!isHtmlElement(n)) return;
 					const frames = n.tagName === 'IFRAME' ? [n as HTMLIFrameElement] : Array.from(n.querySelectorAll('iframe'));
 					for (const f of frames) {
 						if (!editors.has(f)) continue;
@@ -219,52 +291,33 @@ export class CanvasMindmaps {
 
 		// Follow the native drag: branches move with their card, and dropping a card
 		// on another one re-attaches it there.
-		// eslint-disable-next-line @typescript-eslint/no-this-alias -- monkey-around wrappers rebind `this` to the patched object
-		const self = this;
-		const unpatch = around(canvas as unknown as Record<string, (...args: unknown[]) => unknown>, {
-			handleSelectionDrag: (next) =>
-				function (this: Canvas, ...args: unknown[]) {
-					const result = next.apply(this, args);
-					self.beginDrag(canvas);
-					return result;
-				},
-			markMoved: (next) =>
-				function (this: Canvas, ...args: unknown[]) {
-					const result = next.apply(this, args);
-					self.onNodeMoved(canvas, args[0]);
-					return result;
-				},
-			updateSelection: (next) =>
-				function (this: Canvas, ...args: unknown[]) {
-					const result = next.apply(this, args);
-					if (self.pendingNew.size) window.setTimeout(() => self.sweepEmpty(canvas), 0);
-					return result;
-				},
-			deleteSelection: (next) =>
-				function (this: Canvas, ...args: unknown[]) {
-					return self.deleteSelection(canvas, () => next.apply(this, args));
-				},
-			setDragging: (next) =>
-				function (this: Canvas, ...args: unknown[]) {
-					const result = next.apply(this, args);
-					if (!args[0]) self.endDrag(canvas);
-					return result;
-				},
+		const unpatch = patchCanvasInternals(canvas, {
+			onSelectionDrag: () => this.beginDrag(canvas),
+			onMarkMoved: (item) => this.onNodeMoved(canvas, item),
+			onUpdateSelection: () => {
+				if (this.pendingNew.size) this.schedule(canvas, () => this.sweepEmpty(canvas), 0);
+			},
+			onDeleteSelection: (native) => this.deleteSelection(canvas, native),
+			onSetDragging: (dragging) => {
+				if (!dragging) this.endDrag(canvas);
+			},
 		});
 
+		let cleaned = false;
 		const cleanup = () => {
+			if (cleaned) return;
+			cleaned = true;
+			this.attached.delete(canvas);
 			unpatch();
 			canvas.wrapperEl.removeEventListener('keydown', onKey, true);
 			canvas.wrapperEl.removeEventListener('pointerup', onPointerUp, true);
-			for (const h of arrowHandlers) scope?.unregister(h);
+			unregisterArrows();
 			observer.disconnect();
 			editors.forEach((off) => off());
 			editors.clear();
-			this.attached.delete(canvas);
-			this.allCleanups.delete(cleanup);
+			this.clearCanvasResources(canvas);
 		};
 		this.attached.set(canvas, cleanup);
-		this.allCleanups.add(cleanup);
 	}
 
 	private nodeForElement(canvas: Canvas, el: HTMLElement): CanvasNode | undefined {
@@ -443,19 +496,31 @@ export class CanvasMindmaps {
 
 	private animationsOn() {
 		const s = this.plugin.settings;
-		return s.animations && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (!s.animations) return false;
+		if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+			return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		}
+		return true;
 	}
 
 	/** Animate cards to their targets; `key` (the map's root) lets several maps animate at once. */
 	private animate(canvas: Canvas, key: object, targets: Map<CanvasNode, { x: number; y: number }>, done?: () => void) {
-		cancelAnimationFrame(this.anims.get(key) ?? 0);
-		window.clearTimeout(this.fallbacks.get(key));
+		const prev = this.anims.get(key);
+		if (prev) {
+			this.cancelRaf(prev.canvas, prev.raf);
+			this.cancelTimer(prev.canvas, prev.fallback);
+			this.anims.delete(key);
+		}
 		let finished = false;
 		const finish = () => {
 			if (finished) return;
 			finished = true;
-			cancelAnimationFrame(this.anims.get(key) ?? 0);
-			window.clearTimeout(this.fallbacks.get(key));
+			const cur = this.anims.get(key);
+			if (cur) {
+				this.cancelRaf(cur.canvas, cur.raf);
+				this.cancelTimer(cur.canvas, cur.fallback);
+				this.anims.delete(key);
+			}
 			for (const [n, t] of targets) {
 				n.moveTo(t);
 				if (this.heading.get(n) === t) this.heading.delete(n);
@@ -470,7 +535,13 @@ export class CanvasMindmaps {
 		if (!duration || !moving.length) return finish();
 		const from = new Map(moving.map(([n]) => [n, { x: n.x, y: n.y }]));
 		const t0 = performance.now();
+		const entry: { raf: number; fallback: ReturnType<typeof globalThis.setTimeout> | undefined; canvas: Canvas } = {
+			raf: 0,
+			fallback: undefined,
+			canvas,
+		};
 		const step = (now: number) => {
+			if (finished) return;
 			const t = Math.min(1, (now - t0) / duration);
 			const e = 1 - Math.pow(1 - t, 3);
 			for (const [n, to] of moving) {
@@ -478,12 +549,13 @@ export class CanvasMindmaps {
 				n.moveTo({ x: f.x + (to.x - f.x) * e, y: f.y + (to.y - f.y) * e });
 			}
 			canvas.requestFrame?.();
-			if (t < 1) this.anims.set(key, window.requestAnimationFrame(step));
+			if (t < 1) entry.raf = this.scheduleRaf(canvas, step);
 			else finish();
 		};
-		this.anims.set(key, window.requestAnimationFrame(step));
+		entry.raf = this.scheduleRaf(canvas, step);
 		// Frames pause while the window is hidden: never leave cards mid-flight.
-		this.fallbacks.set(key, window.setTimeout(finish, duration + 150));
+		entry.fallback = this.schedule(canvas, finish, duration + 150);
+		this.anims.set(key, entry);
 	}
 
 	// ─── Dragging ──────────────────────────────────────────────────────────────
@@ -658,10 +730,10 @@ export class CanvasMindmaps {
 			save: false,
 		});
 		if (color) node.setColor(color);
-		this.pendingNew.set(node, performance.now());
-		window.setTimeout(() => this.sweepEmpty(canvas), 800);
+		this.pendingNew.set(node, { created: performance.now(), canvas });
+		this.schedule(canvas, () => this.sweepEmpty(canvas), 800);
 		node.nodeEl.addClass('mm-canvas-enter');
-		window.setTimeout(() => node.nodeEl.removeClass('mm-canvas-enter'), 600);
+		this.schedule(canvas, () => node.nodeEl.removeClass('mm-canvas-enter'), 600);
 
 		// Wire the edge to the parent now; relayout re-routes it onto the spine if needed.
 		canvas.importData(
@@ -757,39 +829,44 @@ export class CanvasMindmaps {
 	private onEditEnd(canvas: Canvas, node: CanvasNode) {
 		if (!canvas.nodes.has(node.id) || !this.isInMap(canvas, node)) return;
 		// Wait for the card's preview to render, then shrink-wrap it around its text.
-		window.setTimeout(() => {
-			if (!canvas.nodes.has(node.id) || node.isEditing) return;
-			// Like the Markdown view: a topic left empty disappears.
-			if (this.isEmptyLeaf(canvas, node)) {
-				const parent = this.parentOf(canvas, node);
-				this.pendingNew.delete(node);
-				this.deleteBranch(canvas, node);
-				if (parent && canvas.nodes.has(parent.id)) canvas.selectOnly(parent);
-				return;
-			}
-			this.fitCard(node);
-			this.relayout(canvas, this.rootOf(canvas, node));
-		}, 150);
+		this.schedule(
+			canvas,
+			() => {
+				if (!canvas.nodes.has(node.id) || node.isEditing) return;
+				// Like the Markdown view: a topic left empty disappears.
+				if (this.isEmptyLeaf(canvas, node)) {
+					const parent = this.parentOf(canvas, node);
+					this.pendingNew.delete(node);
+					this.deleteBranch(canvas, node);
+					if (parent && canvas.nodes.has(parent.id)) canvas.selectOnly(parent);
+					return;
+				}
+				this.fitCard(node);
+				this.relayout(canvas, this.rootOf(canvas, node));
+			},
+			150,
+		);
 	}
 
 	/** Drop new cards that were left empty and are no longer being edited or selected. */
 	private sweepEmpty(canvas: Canvas) {
+		if (!this.attached.has(canvas)) return;
 		const roots = new Set<CanvasNode>();
 		const now = performance.now();
-		for (const [n, created] of Array.from(this.pendingNew)) {
+		for (const [n, meta] of Array.from(this.pendingNew)) {
+			if (meta.canvas !== canvas) continue;
 			if (!canvas.nodes.has(n.id)) {
 				this.pendingNew.delete(n);
 				continue;
 			}
-			if ((n as unknown as { canvas: Canvas }).canvas !== canvas) continue;
 			if (n.isEditing) {
 				// Check again once editing ends, even if the editor's exit went unnoticed.
-				window.setTimeout(() => this.sweepEmpty(canvas), 500);
+				this.schedule(canvas, () => this.sweepEmpty(canvas), 500);
 				continue;
 			}
 			// Still selected and just created: its editor may be about to open.
-			if (canvas.selection.has(n) && now - created < 600) {
-				window.setTimeout(() => this.sweepEmpty(canvas), 650 - (now - created));
+			if (canvas.selection.has(n) && now - meta.created < 600) {
+				this.schedule(canvas, () => this.sweepEmpty(canvas), 650 - (now - meta.created));
 				continue;
 			}
 			this.pendingNew.delete(n);

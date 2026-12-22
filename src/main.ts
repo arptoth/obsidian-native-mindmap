@@ -4,39 +4,28 @@ import {
 	Menu,
 	Notice,
 	Plugin,
-	TAbstractFile,
 	TFile,
 	TFolder,
 	ViewState,
 	WorkspaceLeaf,
 	normalizePath,
 } from 'obsidian';
-import { around } from 'monkey-around';
+import {
+	TimerRegistry,
+	patchExplorerTitles,
+	patchLeafViewState,
+	patchPiAgentSelection,
+	type ExplorerItem,
+	type PiAgentPluginLike,
+} from './adapters';
 import { FRONTMATTER_KEY } from './model';
 import { LAYOUTS, normalizeLayout } from './layout';
 import { CanvasMindmaps, type Canvas, type CanvasNode } from './canvas';
 import { DEFAULT_SETTINGS, MindmapSettingTab, type MindmapSettings } from './settings';
 import { MindmapView, VIEW_TYPE_MINDMAP } from './view';
 
-interface ExplorerItem {
-	selfEl?: HTMLElement;
-	file?: TAbstractFile;
-}
-
 interface CanvasMenuEvents {
 	on(name: 'canvas:node-menu', callback: (menu: Menu, node: CanvasNode) => void): EventRef;
-}
-
-interface PiAgentPluginLike {
-	getEditorSelection?: () => string;
-	graph?: { getActiveFile?: () => TFile | undefined };
-}
-
-interface PluginManagerApp {
-	plugins?: {
-		plugins?: Record<string, unknown>;
-		getPlugin?(id: string): unknown;
-	};
 }
 
 const TEMPLATE = `---\n${FRONTMATTER_KEY}: basic\n---\n\n# Central idea\n`;
@@ -47,6 +36,7 @@ export default class MindmapPlugin extends Plugin {
 	private markdownLeaves = new WeakMap<WorkspaceLeaf, string>();
 	private headerActions = new WeakMap<MarkdownView, HTMLElement>();
 	private piPatched = false;
+	private timers = new TimerRegistry();
 	canvasMaps = new CanvasMindmaps(this);
 
 	async onload() {
@@ -75,13 +65,16 @@ export default class MindmapPlugin extends Plugin {
 			),
 		);
 		this.register(() => this.canvasMaps.detachAll());
+		this.register(() => this.timers.clearAll());
 		this.registerEvent(
 			this.app.metadataCache.on('changed', (file) => {
 				this.syncHeaderActions();
 				this.syncExplorerBadges(file);
 			}),
 		);
-		this.registerEvent(this.app.vault.on('rename', (file) => window.setTimeout(() => this.syncExplorerBadges(file), 50)));
+		this.registerEvent(
+			this.app.vault.on('rename', (file) => this.timers.setTimeout(() => this.syncExplorerBadges(file), 50)),
+		);
 		this.register(() => document.querySelectorAll('.mm-file-tag').forEach((el) => el.remove()));
 		this.app.workspace.onLayoutReady(() => {
 			this.patchExplorer();
@@ -128,23 +121,13 @@ export default class MindmapPlugin extends Plugin {
 	 */
 	private patchPiAgentSelection() {
 		if (this.piPatched) return;
-		const mgr = (this.app as unknown as PluginManagerApp).plugins;
-		const pi = (mgr?.getPlugin?.('pi-agent') ?? mgr?.plugins?.['pi-agent']) as PiAgentPluginLike | undefined;
-		if (!pi || typeof pi.getEditorSelection !== 'function') return;
+		const { patched, cleanup } = patchPiAgentSelection(this.app, (pi) => this.getActiveMindmapSelection(pi));
+		if (!patched) return;
 		this.piPatched = true;
-		// eslint-disable-next-line @typescript-eslint/no-this-alias -- monkey-around wrappers rebind `this`
-		const plugin = this;
-		this.register(
-			around(pi as unknown as { getEditorSelection: () => string }, {
-				getEditorSelection(next) {
-					return function (this: PiAgentPluginLike) {
-						const existing = next.call(this);
-						if (existing && existing.trim()) return existing;
-						return plugin.getActiveMindmapSelection(this);
-					};
-				},
-			}),
-		);
+		this.register(() => {
+			cleanup();
+			this.piPatched = false;
+		});
 	}
 
 	private getActiveMindmapSelection(pi?: PiAgentPluginLike): string {
@@ -173,22 +156,16 @@ export default class MindmapPlugin extends Plugin {
 
 	/** Open mindmap notes in the mindmap view, wherever Obsidian opens them from. */
 	private patchLeaves() {
-		// eslint-disable-next-line @typescript-eslint/no-this-alias -- monkey-around wrappers rebind `this` to the patched object
-		const plugin = this;
 		this.register(
-			around(WorkspaceLeaf.prototype, {
-				setViewState(next) {
-					return function (this: WorkspaceLeaf, state: ViewState, ...rest: unknown[]) {
-						const path = state?.state?.file;
-						if (state?.type === 'markdown' && typeof path === 'string' && plugin.markdownLeaves.get(this) !== path) {
-							const file = plugin.app.vault.getAbstractFileByPath(path);
-							if (file instanceof TFile && plugin.isMindmapFile(file)) {
-								return next.call(this, { ...state, type: VIEW_TYPE_MINDMAP }, ...rest);
-							}
-						}
-						return next.call(this, state, ...rest);
-					};
-				},
+			patchLeafViewState((leaf, state, rest, next) => {
+				const path = state?.state?.file;
+				if (state?.type === 'markdown' && typeof path === 'string' && this.markdownLeaves.get(leaf) !== path) {
+					const file = this.app.vault.getAbstractFileByPath(path);
+					if (file instanceof TFile && this.isMindmapFile(file)) {
+						return next.call(leaf, { ...state, type: VIEW_TYPE_MINDMAP }, ...rest);
+					}
+				}
+				return next.call(leaf, state, ...rest);
 			}),
 		);
 	}
@@ -231,24 +208,7 @@ export default class MindmapPlugin extends Plugin {
 
 	/** Re-apply the badge whenever the explorer redraws a file's title. */
 	private patchExplorer() {
-		const item = this.explorerItems()
-			.flatMap((items) => Object.values(items))
-			.find((i) => i?.file instanceof TFile);
-		if (!item) return;
-		const proto = Object.getPrototypeOf(item);
-		if (typeof proto?.updateTitle !== 'function') return;
-		// eslint-disable-next-line @typescript-eslint/no-this-alias -- monkey-around wrappers rebind `this` to the patched object
-		const plugin = this;
-		this.register(
-			around(proto, {
-				updateTitle: (next: (...args: unknown[]) => unknown) =>
-					function (this: unknown, ...args: unknown[]) {
-						const result = next.apply(this, args);
-						plugin.syncBadge(this as ExplorerItem);
-						return result;
-					},
-			}),
-		);
+		this.register(patchExplorerTitles(this.explorerItems(), (item) => this.syncBadge(item)));
 	}
 
 	/** Add a "Open as mindmap" button to the header of Markdown views showing a mindmap note. */

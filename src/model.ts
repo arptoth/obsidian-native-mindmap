@@ -43,6 +43,8 @@ export interface MindNode {
 	pos?: { x: number; y: number };
 	/** Optional S / M / L size preset for embedded media / preview cards. */
 	size?: CardSize;
+	/** Preserved unknown metadata tokens from `<!-- mm:... -->`. */
+	extraMeta?: string;
 }
 
 export interface FloatingNode {
@@ -53,6 +55,8 @@ export interface FloatingNode {
 	y: number;
 	/** Optional S / M / L size preset for floating cards. */
 	size?: CardSize;
+	/** Preserved unknown metadata tokens from `<!-- mm:... -->`. */
+	extraMeta?: string;
 }
 
 export interface MindLink {
@@ -88,6 +92,7 @@ export function createNode(
 	stableId?: string,
 	pos?: { x: number; y: number },
 	size?: CardSize,
+	extraMeta?: string,
 ): MindNode {
 	return {
 		id: uid(),
@@ -97,6 +102,7 @@ export function createNode(
 		...(stableId ? { stableId } : {}),
 		...(pos ? { pos: { x: Math.round(pos.x), y: Math.round(pos.y) } } : {}),
 		...(size && size !== 'm' ? { size } : {}),
+		...(extraMeta ? { extraMeta } : {}),
 	};
 }
 
@@ -106,6 +112,7 @@ export function createFloatingNode(
 	y: number,
 	stableId = shortId('f'),
 	size?: CardSize,
+	extraMeta?: string,
 ): FloatingNode {
 	return {
 		id: uid(),
@@ -114,6 +121,7 @@ export function createFloatingNode(
 		x: Math.round(x),
 		y: Math.round(y),
 		...(size && size !== 'm' ? { size } : {}),
+		...(extraMeta ? { extraMeta } : {}),
 	};
 }
 
@@ -121,10 +129,33 @@ const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 const LIST_RE = /^([ \t]*)(?:[-*+]|\d+[.)])(?:[ \t]+(.*))?$/;
 const H1_RE = /^#[ \t]+(.+?)[ \t]*$/;
 const FLOATING_HEADING_RE = /^##[ \t]+Floating[ \t]*$/i;
-const META_COMMENT_RE = /\s*<!--\s*mm:([^>]+?)\s*-->\s*$/;
-const LINKS_BLOCK_RE = /<!--\s*mm:links\r?\n([\s\S]*?)-->/g;
+const META_COMMENT_RE = /\s*<!--\s*mm:((?:(?!-->)[\s\S])+?)\s*-->\s*$/;
+const LINKS_OPEN_RE = /^[ \t]*<!--\s*mm:links(?=$|\s|-->)([\s\S]*)$/;
 const LINK_LINE_RE =
 	/^([A-Za-z0-9_-]+)\s*->\s*([A-Za-z0-9_-]+)(?:\s*:\s*"((?:[^"\\]|\\.)*)")?(?:\s+@bend=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?))?\s*$/;
+const META_TOKEN_RE = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
+const ID_TOKEN_RE = /^id=([A-Za-z0-9_-]+)$/;
+const POS_TOKEN_RE = /^pos=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/;
+const SIZE_TOKEN_RE = /^size=(s|m|l)$/i;
+
+interface FenceState {
+	char: '`' | '~';
+	len: number;
+}
+
+function matchFenceOpen(line: string): FenceState | null {
+	const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+	if (!m) return null;
+	const char = m[1][0] as '`' | '~';
+	if (char === '`' && m[2].includes('`')) return null;
+	return { char, len: m[1].length };
+}
+
+function isFenceClose(line: string, fence: FenceState): boolean {
+	const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+	if (!m) return false;
+	return m[1][0] === fence.char && m[1].length >= fence.len;
+}
 
 function indentWidth(ws: string): number {
 	let w = 0;
@@ -137,6 +168,7 @@ interface ParsedMeta {
 	stableId?: string;
 	pos?: { x: number; y: number };
 	size?: CardSize;
+	extraMeta?: string;
 }
 
 function extractNodeMeta(raw: string): ParsedMeta {
@@ -144,23 +176,52 @@ function extractNodeMeta(raw: string): ParsedMeta {
 	if (!m) return { text: raw.trim() };
 	const text = raw.slice(0, m.index).trim();
 	const meta = m[1];
-	const idMatch = /\bid=([A-Za-z0-9_-]+)/.exec(meta);
-	const posMatch = /\bpos=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/.exec(meta);
-	const sizeMatch = /\bsize=(s|m|l)\b/i.exec(meta);
-	const size = sizeMatch ? (sizeMatch[1].toLowerCase() as CardSize) : undefined;
+	let stableId: string | undefined;
+	let pos: { x: number; y: number } | undefined;
+	let size: CardSize | undefined;
+	const extraTokens: string[] = [];
+
+	const tokens = meta.match(META_TOKEN_RE) ?? [];
+	for (const token of tokens) {
+		const idMatch = ID_TOKEN_RE.exec(token);
+		if (idMatch && !stableId) {
+			stableId = idMatch[1];
+			continue;
+		}
+		const posMatch = POS_TOKEN_RE.exec(token);
+		if (posMatch && !pos) {
+			pos = { x: Number(posMatch[1]), y: Number(posMatch[2]) };
+			continue;
+		}
+		const sizeMatch = SIZE_TOKEN_RE.exec(token);
+		if (sizeMatch && !size) {
+			const parsed = sizeMatch[1].toLowerCase() as CardSize;
+			if (parsed !== 'm') size = parsed;
+			continue;
+		}
+		extraTokens.push(token);
+	}
+
 	return {
 		text,
-		stableId: idMatch?.[1],
-		pos: posMatch ? { x: Number(posMatch[1]), y: Number(posMatch[2]) } : undefined,
-		size: size && size !== 'm' ? size : undefined,
+		stableId,
+		pos,
+		size,
+		extraMeta: extraTokens.length ? extraTokens.join(' ') : undefined,
 	};
 }
 
-function formatNodeMeta(stableId?: string, pos?: { x: number; y: number }, size?: CardSize): string {
+function formatNodeMeta(
+	stableId?: string,
+	pos?: { x: number; y: number },
+	size?: CardSize,
+	extraMeta?: string,
+): string {
 	const parts: string[] = [];
 	if (stableId) parts.push(`id=${stableId}`);
 	if (pos) parts.push(`pos=${Math.round(pos.x)},${Math.round(pos.y)}`);
 	if (size && size !== 'm') parts.push(`size=${size}`);
+	if (extraMeta && extraMeta.trim()) parts.push(extraMeta.trim());
 	return parts.length ? ` <!-- mm:${parts.join(' ')} -->` : '';
 }
 
@@ -179,12 +240,26 @@ class ListBuilder {
 	add(indent: number, rawText: string): MindNode {
 		while (this.stack.length && this.stack[this.stack.length - 1].indent >= indent) this.stack.pop();
 		const parent = this.stack.length ? this.stack[this.stack.length - 1].node : this.root;
-		const { text, stableId, size } = extractNodeMeta(rawText);
-		const node = createNode(text, stableId, undefined, size);
+		const { text, stableId, size, extraMeta } = extractNodeMeta(rawText);
+		const node = createNode(text, stableId, undefined, size, extraMeta);
 		parent.children.push(node);
 		this.stack.push({ indent, node });
 		return node;
 	}
+}
+
+function parseLinkLine(rawLine: string, links: MindLink[]): void {
+	const line = rawLine.trim();
+	if (!line) return;
+	const m = LINK_LINE_RE.exec(line);
+	if (!m) return;
+	links.push({
+		id: uid(),
+		from: m[1],
+		to: m[2],
+		...(m[3] !== undefined ? { label: unescapeLabel(m[3]) } : {}),
+		...(m[4] !== undefined && m[5] !== undefined ? { bend: { dx: Number(m[4]), dy: Number(m[5]) } } : {}),
+	});
 }
 
 export function parseDoc(data: string, fallbackTitle: string): MindDoc {
@@ -197,23 +272,6 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 	}
 
 	const links: MindLink[] = [];
-	body = body.replace(LINKS_BLOCK_RE, (_, content: string) => {
-		for (const rawLine of content.split(/\r?\n/)) {
-			const line = rawLine.trim();
-			if (!line) continue;
-			const m = LINK_LINE_RE.exec(line);
-			if (!m) continue;
-			links.push({
-				id: uid(),
-				from: m[1],
-				to: m[2],
-				...(m[3] !== undefined ? { label: unescapeLabel(m[3]) } : {}),
-				...(m[4] !== undefined && m[5] !== undefined ? { bend: { dx: Number(m[4]), dy: Number(m[5]) } } : {}),
-			});
-		}
-		return '';
-	});
-
 	const roots: MindNode[] = [];
 	const floating: FloatingNode[] = [];
 	const extra: string[] = [];
@@ -222,6 +280,8 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 	let inFloating = false;
 	let lastNode: MindNode | null = null;
 	let lastFloating: FloatingNode | null = null;
+	let fence: FenceState | null = null;
+	let inLinks = false;
 
 	const ensureDefaultRoot = () => {
 		if (!currentRoot) {
@@ -232,13 +292,53 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 	};
 
 	for (const line of body.split(/\r?\n/)) {
+		if (fence) {
+			extra.push(line);
+			if (isFenceClose(line, fence)) fence = null;
+			continue;
+		}
+
+		if (inLinks) {
+			const endIdx = line.indexOf('-->');
+			if (endIdx !== -1) {
+				parseLinkLine(line.slice(0, endIdx), links);
+				inLinks = false;
+			} else {
+				parseLinkLine(line, links);
+			}
+			continue;
+		}
+
+		const linksOpen = LINKS_OPEN_RE.exec(line);
+		if (linksOpen) {
+			const rest = linksOpen[1];
+			const endIdx = rest.indexOf('-->');
+			if (endIdx !== -1) {
+				parseLinkLine(rest.slice(0, endIdx), links);
+			} else {
+				parseLinkLine(rest, links);
+				inLinks = true;
+			}
+			continue;
+		}
+
+		const fenceOpen = matchFenceOpen(line);
+		if (fenceOpen) {
+			fence = fenceOpen;
+			inFloating = false;
+			lastNode = null;
+			lastFloating = null;
+			extra.push(line);
+			continue;
+		}
+
 		const h1 = H1_RE.exec(line);
 		if (h1) {
 			inFloating = false;
 			lastFloating = null;
 			lastNode = null;
-			const { text, stableId, pos, size } = extractNodeMeta(h1[1]);
-			currentRoot = createNode(text, stableId, pos, size);
+			const { text, stableId, pos, size, extraMeta } = extractNodeMeta(h1[1]);
+			currentRoot = createNode(text, stableId, pos, size, extraMeta);
 			roots.push(currentRoot);
 			list = new ListBuilder(currentRoot);
 			continue;
@@ -254,13 +354,14 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 		const m = LIST_RE.exec(line);
 		if (m) {
 			if (inFloating) {
-				const { text, stableId, pos, size } = extractNodeMeta((m[2] ?? '').trim());
+				const { text, stableId, pos, size, extraMeta } = extractNodeMeta((m[2] ?? '').trim());
 				const f = createFloatingNode(
 					text,
 					pos?.x ?? 0,
 					pos?.y ?? floating.length * 140,
 					stableId ?? shortId('f'),
 					size,
+					extraMeta,
 				);
 				floating.push(f);
 				lastFloating = f;
@@ -273,14 +374,17 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 
 		// Indented continuation of a list item.
 		if (!inFloating && lastNode && /^[ \t]+\S/.test(line)) {
-			const { text, stableId, size } = extractNodeMeta(line.trim());
+			const { text, stableId, size, extraMeta } = extractNodeMeta(line.trim());
 			lastNode.text = `${lastNode.text} ${text}`.trim();
 			if (stableId && !lastNode.stableId) lastNode.stableId = stableId;
 			if (size && !lastNode.size) lastNode.size = size;
+			if (extraMeta) {
+				lastNode.extraMeta = lastNode.extraMeta ? `${lastNode.extraMeta} ${extraMeta}` : extraMeta;
+			}
 			continue;
 		}
 		if (inFloating && lastFloating && /^[ \t]+\S/.test(line)) {
-			const { text, stableId, pos, size } = extractNodeMeta(line.trim());
+			const { text, stableId, pos, size, extraMeta } = extractNodeMeta(line.trim());
 			lastFloating.text = `${lastFloating.text} ${text}`.trim();
 			if (stableId) lastFloating.stableId = stableId;
 			if (pos) {
@@ -288,6 +392,9 @@ export function parseDoc(data: string, fallbackTitle: string): MindDoc {
 				lastFloating.y = Math.round(pos.y);
 			}
 			if (size) lastFloating.size = size;
+			if (extraMeta) {
+				lastFloating.extraMeta = lastFloating.extraMeta ? `${lastFloating.extraMeta} ${extraMeta}` : extraMeta;
+			}
 			continue;
 		}
 
@@ -311,7 +418,7 @@ export function toMarkdownList(nodes: MindNode[], depth = 0, usedIds?: Set<strin
 	const lines: string[] = [];
 	const walk = (n: MindNode, d: number) => {
 		const metaId = n.stableId && (!usedIds || usedIds.has(n.stableId)) ? n.stableId : undefined;
-		const meta = formatNodeMeta(metaId, undefined, n.size);
+		const meta = formatNodeMeta(metaId, undefined, n.size, n.extraMeta);
 		lines.push(`${'\t'.repeat(d)}- ${n.text}${meta}`.trimEnd());
 		n.children.forEach((c) => walk(c, d + 1));
 	};
@@ -333,7 +440,7 @@ export function serializeDoc(doc: MindDoc): string {
 	roots.forEach((root, idx) => {
 		if (idx > 0) parts.push('');
 		const metaId = root.stableId && usedIds.has(root.stableId) ? root.stableId : undefined;
-		const meta = formatNodeMeta(metaId, root.pos, root.size);
+		const meta = formatNodeMeta(metaId, root.pos, root.size, root.extraMeta);
 		parts.push(`# ${root.text.trim() || 'Untitled'}${meta}`);
 		const list = toMarkdownList(root.children, 0, usedIds);
 		if (list) parts.push('', list);
@@ -342,7 +449,7 @@ export function serializeDoc(doc: MindDoc): string {
 	if (doc.floating.length) {
 		parts.push('', '## Floating', '');
 		for (const f of doc.floating) {
-			const meta = formatNodeMeta(f.stableId, { x: f.x, y: f.y }, f.size);
+			const meta = formatNodeMeta(f.stableId, { x: f.x, y: f.y }, f.size, f.extraMeta);
 			parts.push(`- ${f.text}${meta}`.trimEnd());
 		}
 	}
@@ -385,6 +492,7 @@ export function cloneTree(node: MindNode): MindNode {
 		...(node.stableId ? { stableId: node.stableId } : {}),
 		...(node.pos ? { pos: { ...node.pos } } : {}),
 		...(node.size ? { size: node.size } : {}),
+		...(node.extraMeta ? { extraMeta: node.extraMeta } : {}),
 		children: node.children.map(cloneTree),
 	};
 }
@@ -397,17 +505,87 @@ export function cloneLinks(list: MindLink[]): MindLink[] {
 	return list.map((l) => ({ ...l, ...(l.bend ? { bend: { ...l.bend } } : {}) }));
 }
 
+function normalizeMatchText(text: string): string {
+	return text.trim().replace(/\s+/g, ' ');
+}
+
+function reuseSiblingLists(prevList: MindNode[], nextList: MindNode[]): void {
+	const usedPrev = new Set<number>();
+	const matched = new Array<number>(nextList.length).fill(-1);
+
+	// (a) Match by stableId first
+	const prevByStable = new Map<string, number[]>();
+	prevList.forEach((node, idx) => {
+		if (!node.stableId) return;
+		const list = prevByStable.get(node.stableId);
+		if (list) list.push(idx);
+		else prevByStable.set(node.stableId, [idx]);
+	});
+	nextList.forEach((node, nextIdx) => {
+		if (!node.stableId) return;
+		const candidates = prevByStable.get(node.stableId);
+		if (!candidates) return;
+		const prevIdx = candidates.find((idx) => !usedPrev.has(idx));
+		if (prevIdx !== undefined) {
+			matched[nextIdx] = prevIdx;
+			usedPrev.add(prevIdx);
+		}
+	});
+
+	// (b) Match remaining by exact normalized text (closest unused match)
+	const prevByText = new Map<string, number[]>();
+	prevList.forEach((node, idx) => {
+		if (usedPrev.has(idx)) return;
+		const key = normalizeMatchText(node.text);
+		const list = prevByText.get(key);
+		if (list) list.push(idx);
+		else prevByText.set(key, [idx]);
+	});
+	nextList.forEach((node, nextIdx) => {
+		if (matched[nextIdx] !== -1) return;
+		const key = normalizeMatchText(node.text);
+		const candidates = prevByText.get(key);
+		if (!candidates) return;
+		let bestIdx = -1;
+		let bestDist = Infinity;
+		for (const prevIdx of candidates) {
+			if (usedPrev.has(prevIdx)) continue;
+			const dist = Math.abs(prevIdx - nextIdx);
+			if (dist < bestDist) {
+				bestDist = dist;
+				bestIdx = prevIdx;
+			}
+		}
+		if (bestIdx !== -1) {
+			matched[nextIdx] = bestIdx;
+			usedPrev.add(bestIdx);
+		}
+	});
+
+	// (c) Positional index fallback for remaining unmatched nodes
+	nextList.forEach((_, nextIdx) => {
+		if (matched[nextIdx] !== -1) return;
+		if (nextIdx < prevList.length && !usedPrev.has(nextIdx)) {
+			matched[nextIdx] = nextIdx;
+			usedPrev.add(nextIdx);
+		}
+	});
+
+	for (let nextIdx = 0; nextIdx < nextList.length; nextIdx++) {
+		const prevIdx = matched[nextIdx];
+		if (prevIdx !== -1) reuseIds(prevList[prevIdx], nextList[nextIdx]);
+	}
+}
+
 /** Keep ids (and fold state) stable across re-parses so the view can animate the diff. */
 export function reuseIds(prev: MindNode, next: MindNode): void {
 	next.id = prev.id;
 	next.collapsed = prev.collapsed;
-	const n = Math.min(prev.children.length, next.children.length);
-	for (let i = 0; i < n; i++) reuseIds(prev.children[i], next.children[i]);
+	reuseSiblingLists(prev.children, next.children);
 }
 
 export function reuseDocIds(prev: MindDoc, next: MindDoc): void {
-	const n = Math.min(prev.roots.length, next.roots.length);
-	for (let i = 0; i < n; i++) reuseIds(prev.roots[i], next.roots[i]);
+	reuseSiblingLists(prev.roots, next.roots);
 
 	const prevFloatByStable = new Map(prev.floating.map((f) => [f.stableId, f]));
 	for (const f of next.floating) {
@@ -415,11 +593,50 @@ export function reuseDocIds(prev: MindDoc, next: MindDoc): void {
 		if (old) f.id = old.id;
 	}
 
-	const prevLinks = new Map(prev.links.map((l) => [`${l.from}->${l.to}`, l]));
-	for (const l of next.links) {
-		const old = prevLinks.get(`${l.from}->${l.to}`);
-		if (old) l.id = old.id;
-	}
+	const usedLinks = new Set<number>();
+	const nextLinkMatched = new Array<boolean>(next.links.length).fill(false);
+
+	// First pass: match by from->to:label
+	const prevByExact = new Map<string, number[]>();
+	prev.links.forEach((l, idx) => {
+		const key = `${l.from}->${l.to}:${l.label ?? ''}`;
+		const list = prevByExact.get(key);
+		if (list) list.push(idx);
+		else prevByExact.set(key, [idx]);
+	});
+	next.links.forEach((l, nextIdx) => {
+		const key = `${l.from}->${l.to}:${l.label ?? ''}`;
+		const candidates = prevByExact.get(key);
+		if (!candidates) return;
+		const prevIdx = candidates.find((idx) => !usedLinks.has(idx));
+		if (prevIdx !== undefined) {
+			l.id = prev.links[prevIdx].id;
+			usedLinks.add(prevIdx);
+			nextLinkMatched[nextIdx] = true;
+		}
+	});
+
+	// Second pass: match remaining by from->to
+	const prevByEndpoints = new Map<string, number[]>();
+	prev.links.forEach((l, idx) => {
+		if (usedLinks.has(idx)) return;
+		const key = `${l.from}->${l.to}`;
+		const list = prevByEndpoints.get(key);
+		if (list) list.push(idx);
+		else prevByEndpoints.set(key, [idx]);
+	});
+	next.links.forEach((l, nextIdx) => {
+		if (nextLinkMatched[nextIdx]) return;
+		const key = `${l.from}->${l.to}`;
+		const candidates = prevByEndpoints.get(key);
+		if (!candidates) return;
+		const prevIdx = candidates.find((idx) => !usedLinks.has(idx));
+		if (prevIdx !== undefined) {
+			l.id = prev.links[prevIdx].id;
+			usedLinks.add(prevIdx);
+			nextLinkMatched[nextIdx] = true;
+		}
+	});
 }
 
 export function countDescendants(node: MindNode): number {

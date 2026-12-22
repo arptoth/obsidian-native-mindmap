@@ -1,4 +1,5 @@
 import { requestUrl } from 'obsidian';
+import { isYouTubeUrl } from './youtube';
 
 export interface LinkPreviewData {
 	url: string;
@@ -12,7 +13,25 @@ export interface LinkPreviewData {
 	failed?: boolean;
 }
 
-const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+export interface LinkPreviewFetchResponse {
+	status: number;
+	headers?: Record<string, string>;
+	text?: string;
+}
+
+export type LinkPreviewFetcher = (url: string) => Promise<LinkPreviewFetchResponse>;
+
+export type LinkPreviewStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+export interface LinkPreviewServiceOptions {
+	storage?: LinkPreviewStorage | null;
+	fetchUrl?: LinkPreviewFetcher;
+	now?: () => number;
+	maxEntries?: number;
+	successTtlMs?: number;
+	failedTtlMs?: number;
+}
+
 const URL_IN_TEXT_RE = /https?:\/\/[^\s<>"')\]]+/gi;
 const WIKILINK_EMBED_RE = /!\[\[[^\]]*\]\]/g;
 const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)]*\)/g;
@@ -32,30 +51,6 @@ const NAMED_ENTITIES: Record<string, string> = {
 	apos: "'",
 	nbsp: ' ',
 };
-
-const memoryCache = new Map<string, LinkPreviewData>();
-const inFlight = new Map<string, Promise<LinkPreviewData>>();
-let cacheHydrated = false;
-
-function isYouTubeUrl(parsed: URL): boolean {
-	const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
-	let id: string | null = null;
-	if (host === 'youtu.be') {
-		id = parsed.pathname.split('/').filter(Boolean)[0] ?? null;
-	} else if (
-		host === 'youtube.com' ||
-		host === 'm.youtube.com' ||
-		host === 'music.youtube.com' ||
-		host === 'youtube-nocookie.com'
-	) {
-		const parts = parsed.pathname.split('/').filter(Boolean);
-		if (parts[0] === 'watch') id = parsed.searchParams.get('v');
-		else if (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live' || parts[0] === 'v') {
-			id = parts[1] ?? null;
-		}
-	}
-	return Boolean(id && YOUTUBE_ID_RE.test(id));
-}
 
 export function findPreviewUrlInText(text: string): string | null {
 	if (!text) return null;
@@ -217,92 +212,6 @@ export function parseOpenGraphHtml(html: string, pageUrl: string): Omit<LinkPrev
 	return result;
 }
 
-function isExpired(entry: LinkPreviewData, now = Date.now()): boolean {
-	const ttl = entry.failed ? FAILED_TTL_MS : SUCCESS_TTL_MS;
-	return now - entry.fetchedAt > ttl;
-}
-
-function hydrateCache(): void {
-	if (cacheHydrated) return;
-	cacheHydrated = true;
-	try {
-		if (typeof localStorage === 'undefined') return;
-		const raw = localStorage.getItem(CACHE_STORAGE_KEY);
-		if (!raw) return;
-		const parsed = JSON.parse(raw);
-		if (!Array.isArray(parsed)) return;
-		const now = Date.now();
-		for (const item of parsed) {
-			if (
-				item &&
-				typeof item === 'object' &&
-				typeof item.url === 'string' &&
-				typeof item.domain === 'string' &&
-				typeof item.fetchedAt === 'number' &&
-				!isExpired(item as LinkPreviewData, now)
-			) {
-				memoryCache.set(item.url, item as LinkPreviewData);
-			}
-		}
-		while (memoryCache.size > MAX_CACHE_ENTRIES) {
-			const oldestKey = memoryCache.keys().next().value;
-			if (oldestKey === undefined) break;
-			memoryCache.delete(oldestKey);
-		}
-	} catch {
-		// Ignore storage / parse errors in restricted environments.
-	}
-}
-
-function persistCache(): void {
-	try {
-		if (typeof localStorage === 'undefined') return;
-		localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(Array.from(memoryCache.values())));
-	} catch {
-		// Ignore quota or unavailable localStorage errors.
-	}
-}
-
-function setCachedEntry(entry: LinkPreviewData): void {
-	hydrateCache();
-	memoryCache.delete(entry.url);
-	memoryCache.set(entry.url, entry);
-	while (memoryCache.size > MAX_CACHE_ENTRIES) {
-		const oldestKey = memoryCache.keys().next().value;
-		if (oldestKey === undefined) break;
-		memoryCache.delete(oldestKey);
-	}
-	persistCache();
-}
-
-export function getCachedLinkPreview(url: string): LinkPreviewData | null {
-	hydrateCache();
-	const entry = memoryCache.get(url);
-	if (!entry) return null;
-	if (isExpired(entry)) {
-		memoryCache.delete(url);
-		persistCache();
-		return null;
-	}
-	// Refresh LRU recency.
-	memoryCache.delete(url);
-	memoryCache.set(url, entry);
-	return entry;
-}
-
-export function clearLinkPreviewCache(): void {
-	memoryCache.clear();
-	inFlight.clear();
-	cacheHydrated = true;
-	try {
-		if (typeof localStorage !== 'undefined') {
-			localStorage.removeItem(CACHE_STORAGE_KEY);
-		}
-	} catch {
-		// Ignore storage errors.
-	}
-}
-
 function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, name: string): string | undefined {
 	if (!headers) return undefined;
 	const lower = name.toLowerCase();
@@ -312,59 +221,197 @@ function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, n
 	return undefined;
 }
 
-function buildFallbackEntry(url: string): LinkPreviewData {
-	const { domain, origin } = getDomainAndOrigin(url);
-	const entry: LinkPreviewData = {
+function defaultFetchUrl(url: string): Promise<LinkPreviewFetchResponse> {
+	return requestUrl({
 		url,
-		domain,
-		title: domain,
-		fetchedAt: Date.now(),
-		failed: true,
-	};
-	if (origin) {
-		entry.favicon = `${origin}/favicon.ico`;
-	}
-	return entry;
+		method: 'GET',
+		headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
+		throw: false,
+	});
 }
 
-export async function fetchLinkPreview(url: string): Promise<LinkPreviewData> {
-	const cached = getCachedLinkPreview(url);
-	if (cached) return cached;
+export class LinkPreviewService {
+	private readonly memoryCache = new Map<string, LinkPreviewData>();
+	private readonly inFlight = new Map<string, Promise<LinkPreviewData>>();
+	private cacheHydrated = false;
 
-	const existing = inFlight.get(url);
-	if (existing) return existing;
+	private readonly storage: LinkPreviewStorage | null | undefined;
+	private readonly fetchUrl: LinkPreviewFetcher;
+	private readonly now: () => number;
+	private readonly maxEntries: number;
+	private readonly successTtlMs: number;
+	private readonly failedTtlMs: number;
 
-	const promise = (async (): Promise<LinkPreviewData> => {
+	constructor(options: LinkPreviewServiceOptions = {}) {
+		this.storage = options.storage;
+		this.fetchUrl = options.fetchUrl ?? defaultFetchUrl;
+		this.now = options.now ?? (() => Date.now());
+		this.maxEntries = options.maxEntries ?? MAX_CACHE_ENTRIES;
+		this.successTtlMs = options.successTtlMs ?? SUCCESS_TTL_MS;
+		this.failedTtlMs = options.failedTtlMs ?? FAILED_TTL_MS;
+	}
+
+	private getStorage(): LinkPreviewStorage | null {
+		if (this.storage !== undefined) return this.storage;
 		try {
-			const res = await requestUrl({
-				url,
-				method: 'GET',
-				headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8' },
-				throw: false,
-			});
-			const contentType = getHeaderCaseInsensitive(res.headers, 'content-type');
-			const isHtml = !contentType || /text\/html|application\/xhtml\+xml/i.test(contentType);
-			if (res.status >= 200 && res.status < 300 && isHtml && typeof res.text === 'string' && res.text.trim()) {
-				const parsed = parseOpenGraphHtml(res.text, url);
-				const entry: LinkPreviewData = {
-					...parsed,
-					fetchedAt: Date.now(),
-				};
-				setCachedEntry(entry);
-				return entry;
+			return typeof localStorage !== 'undefined' ? localStorage : null;
+		} catch {
+			return null;
+		}
+	}
+
+	private isExpired(entry: LinkPreviewData, now = this.now()): boolean {
+		const ttl = entry.failed ? this.failedTtlMs : this.successTtlMs;
+		return now - entry.fetchedAt > ttl;
+	}
+
+	private evictOverflow(): void {
+		while (this.memoryCache.size > this.maxEntries) {
+			const oldestKey = this.memoryCache.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.memoryCache.delete(oldestKey);
+		}
+	}
+
+	private hydrateCache(): void {
+		if (this.cacheHydrated) return;
+		this.cacheHydrated = true;
+		try {
+			const storage = this.getStorage();
+			if (!storage) return;
+			const raw = storage.getItem(CACHE_STORAGE_KEY);
+			if (!raw) return;
+			const parsed = JSON.parse(raw);
+			if (!Array.isArray(parsed)) return;
+			const now = this.now();
+			for (const item of parsed) {
+				if (
+					item &&
+					typeof item === 'object' &&
+					typeof item.url === 'string' &&
+					typeof item.domain === 'string' &&
+					typeof item.fetchedAt === 'number' &&
+					!this.isExpired(item as LinkPreviewData, now)
+				) {
+					this.memoryCache.set(item.url, item as LinkPreviewData);
+				}
+			}
+			this.evictOverflow();
+		} catch {
+			// Ignore storage / parse errors in restricted environments.
+		}
+	}
+
+	private persistCache(): void {
+		try {
+			const storage = this.getStorage();
+			if (!storage) return;
+			storage.setItem(CACHE_STORAGE_KEY, JSON.stringify(Array.from(this.memoryCache.values())));
+		} catch {
+			// Ignore quota or unavailable storage errors.
+		}
+	}
+
+	private setCachedEntry(entry: LinkPreviewData): void {
+		this.hydrateCache();
+		this.memoryCache.delete(entry.url);
+		this.memoryCache.set(entry.url, entry);
+		this.evictOverflow();
+		this.persistCache();
+	}
+
+	private buildFallbackEntry(url: string): LinkPreviewData {
+		const { domain, origin } = getDomainAndOrigin(url);
+		const entry: LinkPreviewData = {
+			url,
+			domain,
+			title: domain,
+			fetchedAt: this.now(),
+			failed: true,
+		};
+		if (origin) {
+			entry.favicon = `${origin}/favicon.ico`;
+		}
+		return entry;
+	}
+
+	getCached(url: string): LinkPreviewData | null {
+		this.hydrateCache();
+		const entry = this.memoryCache.get(url);
+		if (!entry) return null;
+		if (this.isExpired(entry)) {
+			this.memoryCache.delete(url);
+			this.persistCache();
+			return null;
+		}
+		// Refresh LRU recency.
+		this.memoryCache.delete(url);
+		this.memoryCache.set(url, entry);
+		return entry;
+	}
+
+	clear(): void {
+		this.memoryCache.clear();
+		this.inFlight.clear();
+		this.cacheHydrated = true;
+		try {
+			const storage = this.getStorage();
+			if (storage) {
+				storage.removeItem(CACHE_STORAGE_KEY);
 			}
 		} catch {
-			// Fall through to cached fallback.
+			// Ignore storage errors.
 		}
-		const fallback = buildFallbackEntry(url);
-		setCachedEntry(fallback);
-		return fallback;
-	})();
-
-	inFlight.set(url, promise);
-	try {
-		return await promise;
-	} finally {
-		inFlight.delete(url);
 	}
+
+	async fetch(url: string): Promise<LinkPreviewData> {
+		const cached = this.getCached(url);
+		if (cached) return cached;
+
+		const existing = this.inFlight.get(url);
+		if (existing) return existing;
+
+		const promise = (async (): Promise<LinkPreviewData> => {
+			try {
+				const res = await this.fetchUrl(url);
+				const contentType = getHeaderCaseInsensitive(res.headers, 'content-type');
+				const isHtml = !contentType || /text\/html|application\/xhtml\+xml/i.test(contentType);
+				if (res.status >= 200 && res.status < 300 && isHtml && typeof res.text === 'string' && res.text.trim()) {
+					const parsed = parseOpenGraphHtml(res.text, url);
+					const entry: LinkPreviewData = {
+						...parsed,
+						fetchedAt: this.now(),
+					};
+					this.setCachedEntry(entry);
+					return entry;
+				}
+			} catch {
+				// Fall through to cached fallback.
+			}
+			const fallback = this.buildFallbackEntry(url);
+			this.setCachedEntry(fallback);
+			return fallback;
+		})();
+
+		this.inFlight.set(url, promise);
+		try {
+			return await promise;
+		} finally {
+			this.inFlight.delete(url);
+		}
+	}
+}
+
+const defaultService = new LinkPreviewService();
+
+export function getCachedLinkPreview(url: string): LinkPreviewData | null {
+	return defaultService.getCached(url);
+}
+
+export function clearLinkPreviewCache(): void {
+	defaultService.clear();
+}
+
+export function fetchLinkPreview(url: string): Promise<LinkPreviewData> {
+	return defaultService.fetch(url);
 }
